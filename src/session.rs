@@ -4,6 +4,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fs::{DirBuilder, File, OpenOptions};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -417,40 +418,189 @@ pub fn child_runtime_dir(prefix: &str) -> anyhow::Result<PathBuf> {
     Ok(rt)
 }
 
-/// Runtime dirs waytty created, in creation order, with their device and
-/// inode: `remove_runtime_dirs` removes them on exit, also from the panic
-/// hook.
-static RUNTIME_DIRS: Mutex<Vec<(PathBuf, u64, u64)>> = Mutex::new(Vec::new());
+/// A runtime dir waytty created: its path, device and inode.
+#[derive(Clone)]
+struct RuntimeDir {
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+}
+
+/// Runtime dirs waytty created, in creation order, and the files waytty
+/// itself put in them (its Wayland socket and lock): `remove_runtime_dirs`
+/// removes them on exit, also from the panic hook.
+static RUNTIME_DIRS: Mutex<(Vec<RuntimeDir>, Vec<PathBuf>)> = Mutex::new((Vec::new(), Vec::new()));
 
 fn register_runtime_dir(dir: &Path) {
     use std::os::unix::fs::MetadataExt;
     if let Ok(m) = std::fs::symlink_metadata(dir) {
-        RUNTIME_DIRS.lock().unwrap_or_else(|p| p.into_inner()).push((dir.to_path_buf(), m.dev(), m.ino()));
+        let d = RuntimeDir { path: dir.to_path_buf(), dev: m.dev(), ino: m.ino() };
+        RUNTIME_DIRS.lock().unwrap_or_else(|p| p.into_inner()).0.push(d);
     }
 }
 
-/// Remove the runtime dirs waytty created (newest first, so a session dir
-/// goes before a private `XDG_RUNTIME_DIR` holding it). Only a directory
-/// that is still the one created (same device and inode, not a symlink) is
-/// removed, and `remove_runtime_dir` doesn't follow symlinks inside it.
-/// Call only once the session's processes are gone. Allocates (and may run
-/// `fusermount`): in the panic hook it runs after teardown, like the
-/// panic message itself.
+/// Note a file waytty created in one of its runtime dirs, so removing that
+/// dir may delete it.
+pub fn register_runtime_file(file: PathBuf) {
+    RUNTIME_DIRS.lock().unwrap_or_else(|p| p.into_inner()).1.push(file);
+}
+
+/// Remove the runtime dirs waytty created. Call only once the session's
+/// processes are gone. Allocates (and may run `fusermount`): in the panic
+/// hook it runs after teardown, like the panic message itself.
 pub fn remove_runtime_dirs() {
-    use std::os::unix::fs::MetadataExt;
-    let dirs = match RUNTIME_DIRS.try_lock() {
+    let (dirs, files) = match RUNTIME_DIRS.try_lock() {
         Ok(mut d) => std::mem::take(&mut *d),
         Err(std::sync::TryLockError::Poisoned(p)) => std::mem::take(&mut *p.into_inner()),
         // Another thread is registering or removing: leave it to that one.
         Err(std::sync::TryLockError::WouldBlock) => return,
     };
-    for (dir, dev, ino) in dirs.iter().rev() {
-        match std::fs::symlink_metadata(dir) {
-            Ok(m) if m.is_dir() && m.dev() == *dev && m.ino() == *ino => remove_runtime_dir(dir),
-            Ok(_) => tracing::warn!("not removing {}: it was replaced", dir.display()),
-            Err(_) => {}
+    remove_dirs(&dirs, &files);
+}
+
+/// Remove `dirs`, newest first, so a session dir goes before a private
+/// `XDG_RUNTIME_DIR` holding it. A dir is only touched while it is still the
+/// one created (same device and inode, opened without following symlinks).
+///
+/// A session's own runtime dir (one that holds no other registered dir) is
+/// removed with everything in it: waytty made it, and only the session
+/// wrote there. A dir holding another one (the private `XDG_RUNTIME_DIR`
+/// with the session dir inside) loses only the entries waytty created,
+/// `files` and the session dirs, and is then removed only if that left it
+/// empty. If a dir inside it wasn't removed (it was replaced, say), it is
+/// left alone entirely: nothing waytty can't vouch for is ever deleted.
+fn remove_dirs(dirs: &[RuntimeDir], files: &[PathBuf]) {
+    let mut left: Vec<&Path> = Vec::new();
+    for d in dirs.iter().rev() {
+        let inner: Vec<&RuntimeDir> = dirs.iter().filter(|c| c.path.parent() == Some(d.path.as_path())).collect();
+        if let Some(c) = left.iter().find(|c| c.starts_with(&d.path)) {
+            tracing::warn!("not removing {}: {} in it was not removed", d.path.display(), c.display());
+            left.push(&d.path);
+            continue;
+        }
+        let fd = match open_verified(d) {
+            Ok(Some(fd)) => fd,
+            // Already gone.
+            Ok(None) => continue,
+            Err(()) => {
+                left.push(&d.path);
+                continue;
+            }
+        };
+        let ok = if inner.is_empty() {
+            unmount_fuse_under(&d.path);
+            match clear_dir(fd.as_raw_fd()) {
+                Ok(()) => true,
+                Err(e) => {
+                    tracing::warn!("emptying {}: {e}", d.path.display());
+                    false
+                }
+            }
+        } else {
+            // Only what waytty put there.
+            for f in files.iter().filter(|f| f.parent() == Some(d.path.as_path())) {
+                if let Some(name) = f.file_name().and_then(|n| std::ffi::CString::new(n.as_encoded_bytes()).ok()) {
+                    unsafe { libc::unlinkat(fd.as_raw_fd(), name.as_ptr(), 0) };
+                }
+            }
+            true
+        };
+        drop(fd);
+        if !ok {
+            left.push(&d.path);
+            continue;
+        }
+        // Non-recursive: fails if anything else is (still) there.
+        if let Err(e) = std::fs::remove_dir(&d.path) {
+            tracing::warn!("not removing {}: {e}", d.path.display());
+            left.push(&d.path);
         }
     }
+}
+
+/// `d` opened as a directory if it is still the one waytty created,
+/// `Ok(None)` if it no longer exists, `Err` if it can't be vouched for.
+fn open_verified(d: &RuntimeDir) -> Result<Option<OwnedFd>, ()> {
+    use std::os::unix::fs::MetadataExt;
+    let path = std::ffi::CString::new(d.path.as_os_str().as_encoded_bytes()).map_err(|_| ())?;
+    let fd = unsafe {
+        libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+    };
+    if fd < 0 {
+        let e = std::io::Error::last_os_error();
+        if e.raw_os_error() == Some(libc::ENOENT) {
+            return Ok(None);
+        }
+        // ENOTDIR or ELOOP: replaced by a file or a symlink.
+        tracing::warn!("not removing {}: {e}", d.path.display());
+        return Err(());
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let m = fd.try_clone().map(File::from).and_then(|f| f.metadata()).map_err(|_| ())?;
+    if m.dev() != d.dev || m.ino() != d.ino {
+        tracing::warn!("not removing {}: it was replaced", d.path.display());
+        return Err(());
+    }
+    Ok(Some(fd))
+}
+
+/// Delete everything in the directory open as `dir`, never following
+/// symlinks: every name is resolved relative to its verified parent.
+fn clear_dir(dir: libc::c_int) -> std::io::Result<()> {
+    let names = {
+        let dup = unsafe { libc::fcntl(dir, libc::F_DUPFD_CLOEXEC, 0) };
+        if dup < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let dirp = unsafe { libc::fdopendir(dup) };
+        if dirp.is_null() {
+            let e = std::io::Error::last_os_error();
+            unsafe { libc::close(dup) };
+            return Err(e);
+        }
+        unsafe { libc::rewinddir(dirp) };
+        let mut names = Vec::new();
+        loop {
+            let ent = unsafe { libc::readdir(dirp) };
+            if ent.is_null() {
+                break;
+            }
+            let name = unsafe { std::ffi::CStr::from_ptr((*ent).d_name.as_ptr()) };
+            if name != c"." && name != c".." {
+                names.push(name.to_owned());
+            }
+        }
+        unsafe { libc::closedir(dirp) };
+        names
+    };
+    let mut result = Ok(());
+    for name in names {
+        if unsafe { libc::unlinkat(dir, name.as_ptr(), 0) } == 0 {
+            continue;
+        }
+        match std::io::Error::last_os_error().raw_os_error() {
+            Some(libc::ENOENT) => continue,
+            Some(libc::EISDIR) => {}
+            _ => {
+                result = Err(std::io::Error::last_os_error());
+                continue;
+            }
+        }
+        let sub = unsafe {
+            libc::openat(dir, name.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        };
+        if sub >= 0 {
+            let r = clear_dir(sub);
+            unsafe { libc::close(sub) };
+            if r.is_err() {
+                result = r;
+            }
+        }
+        if unsafe { libc::unlinkat(dir, name.as_ptr(), libc::AT_REMOVEDIR) } != 0 {
+            result = Err(std::io::Error::last_os_error());
+        }
+    }
+    result
 }
 
 /// Make waytty's socket `socket_name` (in the real runtime dir) reachable
@@ -462,30 +612,26 @@ pub fn link_socket(rt: &Path, socket_name: &OsStr) -> anyhow::Result<()> {
         .with_context(|| format!("creating {}", link.display()))
 }
 
-/// Remove a private runtime dir, first unmounting FUSE filesystems that
-/// portal and gvfs daemons may have left there.
-pub fn remove_runtime_dir(dir: &Path) {
-    if let Ok(mounts) = std::fs::read_to_string("/proc/self/mountinfo") {
-        for line in mounts.lines() {
-            let Some(mp) = line.split(' ').nth(4) else { continue };
-            let mp = mp.replace("\\040", " ");
-            if Path::new(&mp).starts_with(dir) {
-                for prog in ["fusermount3", "fusermount"] {
-                    let ok = std::process::Command::new(prog)
-                        .args(["-u", "-z", &mp])
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .status()
-                        .is_ok_and(|s| s.success());
-                    if ok {
-                        break;
-                    }
+/// Unmount the FUSE filesystems under `dir` that portal and gvfs daemons
+/// may have left there.
+fn unmount_fuse_under(dir: &Path) {
+    let Ok(mounts) = std::fs::read_to_string("/proc/self/mountinfo") else { return };
+    for line in mounts.lines() {
+        let Some(mp) = line.split(' ').nth(4) else { continue };
+        let mp = mp.replace("\\040", " ");
+        if Path::new(&mp).starts_with(dir) {
+            for prog in ["fusermount3", "fusermount"] {
+                let ok = std::process::Command::new(prog)
+                    .args(["-u", "-z", &mp])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success());
+                if ok {
+                    break;
                 }
             }
         }
-    }
-    if let Err(e) = std::fs::remove_dir_all(dir) {
-        tracing::warn!("removing {}: {e}", dir.display());
     }
 }
 
@@ -1024,5 +1170,64 @@ mod scan_tests {
         assert!(sh_found, "the process group leader");
         assert!(sleep_found, "a descendant in another session");
         assert!(!member(std::process::id() as i32), "not waytty itself");
+    }
+}
+
+#[cfg(test)]
+mod runtime_dir_tests {
+    use super::*;
+
+    fn reg(path: &Path) -> RuntimeDir {
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::symlink_metadata(path).unwrap();
+        RuntimeDir { path: path.to_path_buf(), dev: m.dev(), ino: m.ino() }
+    }
+
+    #[test]
+    fn replaced_session_dir_keeps_its_parent() {
+        let tmp = std::env::temp_dir().join(format!("waytty-rt-test-a-{}", std::process::id()));
+        let parent = tmp.join("waytty-runtime");
+        let child = parent.join("waytty-session-1");
+        std::fs::create_dir_all(&child).unwrap();
+        let dirs = [reg(&parent), reg(&child)];
+        let sock = parent.join("wayland-1");
+        std::fs::write(&sock, "").unwrap();
+        // Someone else's dir takes the session dir's place.
+        std::fs::rename(&child, parent.join("moved")).unwrap();
+        std::fs::create_dir(&child).unwrap();
+        std::fs::write(child.join("marker"), "x").unwrap();
+        remove_dirs(&dirs, std::slice::from_ref(&sock));
+        assert!(child.join("marker").exists(), "the replacement is untouched");
+        assert!(parent.join("moved").exists(), "the parent is left alone");
+        assert!(sock.exists(), "the parent is left alone entirely");
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn parent_loses_only_known_entries() {
+        let tmp = std::env::temp_dir().join(format!("waytty-rt-test-b-{}", std::process::id()));
+        let parent = tmp.join("waytty-runtime");
+        let child = parent.join("waytty-session-1");
+        std::fs::create_dir_all(child.join("dconf")).unwrap();
+        std::fs::write(child.join("dconf/user"), "x").unwrap();
+        let outside = tmp.join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("keep"), "x").unwrap();
+        std::os::unix::fs::symlink(&outside, child.join("link")).unwrap();
+        let sock = parent.join("wayland-1");
+        std::fs::write(&sock, "").unwrap();
+        let dirs = [reg(&parent), reg(&child)];
+        remove_dirs(&dirs, std::slice::from_ref(&sock));
+        assert!(!parent.exists(), "removed: only waytty's entries were in it");
+        assert!(outside.join("keep").exists(), "symlinks aren't followed");
+
+        // Something else in the parent: it stays, with that entry.
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::write(parent.join("other"), "x").unwrap();
+        let dirs = [reg(&parent), reg(&child)];
+        remove_dirs(&dirs, &[]);
+        assert!(!child.exists());
+        assert!(parent.join("other").exists(), "not removed recursively");
+        std::fs::remove_dir_all(tmp).unwrap();
     }
 }

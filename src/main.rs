@@ -424,6 +424,13 @@ fn run(cli: Cli, update_note: Option<String>, cleanup: &mut Cleanup) -> anyhow::
     };
     let mut state = State::new(display, event_loop.handle(), event_loop.get_signal(), term, &opts)?;
     tracing::info!("listening on WAYLAND_DISPLAY={}", state.socket_name.to_string_lossy());
+    if let Some(rt) = &cleanup.private_runtime {
+        // Removed with waytty's private runtime dir if still there.
+        let mut lock = state.socket_name.clone();
+        lock.push(".lock");
+        session::register_runtime_file(rt.join(&state.socket_name));
+        session::register_runtime_file(rt.join(lock));
+    }
 
     match &cleanup.child_runtime {
         Some(rt) => {
