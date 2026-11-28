@@ -80,7 +80,7 @@ impl State {
         for w in self.space.elements() {
             w.toplevel().unwrap().send_pending_configure();
         }
-        self.term.needs_redraw = true;
+        self.core.term.needs_redraw = true;
     }
 
     /// Configure a toplevel to fill the output.
@@ -166,7 +166,7 @@ impl CompositorHandler for State {
 
     fn commit(&mut self, surface: &WlSurface) {
         on_commit_buffer_handler::<Self>(surface);
-        self.term.needs_redraw = true;
+        self.core.term.needs_redraw = true;
         if tracing::enabled!(tracing::Level::TRACE) {
             smithay::backend::renderer::utils::with_renderer_surface_state(surface, |s| {
                 tracing::trace!(
@@ -240,7 +240,7 @@ impl SeatHandler for State {
     }
 
     fn cursor_image(&mut self, _seat: &Seat<Self>, image: CursorImageStatus) {
-        self.term.set_pointer_shape(&image);
+        self.core.term.set_pointer_shape(crate::compositor::pointer_shape(&image));
         self.cursor_status = image;
     }
 
@@ -321,7 +321,7 @@ impl XdgShellHandler for State {
     }
 
     fn popup_destroyed(&mut self, _surface: PopupSurface) {
-        self.term.needs_redraw = true;
+        self.core.term.needs_redraw = true;
     }
 
     fn reposition_request(&mut self, surface: PopupSurface, positioner: PositionerState, token: u32) {

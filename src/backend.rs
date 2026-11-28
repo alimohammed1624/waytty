@@ -1,47 +1,25 @@
-//! The terminal backend: renders the space with Pixman into an offscreen
-//! buffer and ships the damaged parts to the terminal as kitty graphics.
+//! The terminal backend: ships frames to the terminal as kitty graphics and
+//! paces them against the terminal's acknowledgements. It knows nothing about
+//! where frames come from; a [`Guest`](crate::guest::Guest) renders them and
+//! hands them over with [`TermBackend::submit_frame`].
 //!
 //! Frame pacing: a frame is "in flight" from the moment its bytes are queued
 //! until the terminal answers the tagged ack query we append after it (a
 //! kitty graphics query whose image id carries a per-frame sequence number;
 //! the terminal echoes the id back). Tagging means an ack that arrives after
 //! we gave up waiting is recognized as stale instead of being credited to a
-//! later frame. While a
-//! frame is in flight, nothing new is rendered; damage keeps accumulating in
-//! the damage tracker and is sent as one update when the ack arrives. Client
-//! frame callbacks and presentation feedback are released on the ack, so
+//! later frame. While a frame is in flight, nothing new is rendered; the
+//! guest keeps accumulating damage and sends it as one update when the ack
+//! arrives. The guest is told when a frame is on screen (`frame_done`), so
 //! clients draw no faster than the terminal (and the link) can display.
 
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::time::{Duration, Instant};
 
-use smithay::{
-    backend::renderer::{
-        Bind, Offscreen,
-        damage::OutputDamageTracker,
-        element::surface::WaylandSurfaceRenderElement,
-        pixman::PixmanRenderer,
-    },
-    desktop::{
-        space::render_output,
-        utils::{
-            OutputPresentationFeedback, surface_presentation_feedback_flags_from_states,
-        },
-    },
-    input::pointer::CursorImageStatus,
-    output::Mode,
-    reexports::{
-        calloop::RegistrationToken,
-        pixman,
-        wayland_protocols::wp::presentation_time::server::wp_presentation_feedback,
-    },
-    utils::Monotonic,
-    wayland::presentation::Refresh,
-};
+use smithay::reexports::calloop::RegistrationToken;
 
 use crate::kitty::{self, Rect};
 use crate::parser::Parser;
-use crate::state::State;
 use crate::tty::Tty;
 use crate::writer::Writer;
 
@@ -51,7 +29,6 @@ const ACK_TIMEOUT: Duration = Duration::from_secs(3);
 pub const ACK_ID_BASE: u32 = 0x7a7a_0000;
 /// Max damage rectangles per frame.
 const MAX_RECTS: usize = 12;
-const CLEAR_COLOR: [f32; 4] = [0.12, 0.12, 0.14, 1.0];
 
 #[derive(Default, Debug, Clone, Copy)]
 pub struct Stats {
@@ -73,19 +50,18 @@ pub struct TermBackend {
     /// Waiting for a `CSI 16 t` reply to compute the size from cells.
     pub awaiting_cell_size: bool,
 
-    /// Output size in pixels.
+    /// Terminal size in pixels.
     pub size: (u32, u32),
     pub max_fps: u32,
     pub zlib_level: u32,
     pub image_id: u32,
 
-    renderer: PixmanRenderer,
-    fb: Option<pixman::Image<'static, 'static>>,
-    damage_tracker: Option<OutputDamageTracker>,
+    /// Size of the image on the terminal, once one was sent.
+    image_size: Option<(u32, u32)>,
     /// Next frame must transmit the whole image (startup / resize).
     full_pending: bool,
-    image_live: bool,
 
+    /// The guest has something new to show.
     pub needs_redraw: bool,
     /// Ack id of the frame in flight, if any.
     in_flight: Option<u32>,
@@ -93,9 +69,7 @@ pub struct TermBackend {
     /// When the in-flight frame finished writing.
     written_at: Option<Instant>,
     last_frame: Instant,
-    pending_feedback: Option<OutputPresentationFeedback>,
-    frame_callbacks_due: bool,
-    seq: u64,
+    frame_done_due: bool,
     pointer_shape: &'static str,
     /// `pointer_shape` changed and hasn't been sent yet.
     pointer_shape_dirty: bool,
@@ -119,19 +93,14 @@ impl TermBackend {
             max_fps: max_fps.max(1),
             zlib_level,
             image_id: 0x5754_0000 | (std::process::id() & 0xffff),
-            renderer: PixmanRenderer::new()?,
-            fb: None,
-            damage_tracker: None,
+            image_size: None,
             full_pending: true,
-            image_live: false,
             needs_redraw: true,
             in_flight: None,
             ack_seq: 0,
             written_at: None,
             last_frame: Instant::now() - Duration::from_secs(1),
-            pending_feedback: None,
-            frame_callbacks_due: false,
-            seq: 0,
+            frame_done_due: false,
             pointer_shape: "default",
             pointer_shape_dirty: false,
             rgb: Vec::new(),
@@ -143,7 +112,7 @@ impl TermBackend {
         (self.max_fps * 1000) as i32
     }
 
-    fn frame_interval(&self) -> Duration {
+    pub fn frame_interval(&self) -> Duration {
         Duration::from_secs(1) / self.max_fps
     }
 
@@ -153,10 +122,33 @@ impl TermBackend {
         if self.in_flight == Some(id) {
             self.in_flight = None;
             self.written_at = None;
-            self.frame_callbacks_due = true;
+            self.frame_done_due = true;
         } else {
             tracing::debug!(id, expected = ?self.in_flight, "ignoring stale frame ack");
         }
+    }
+
+    /// Stop waiting for an ack that is long overdue.
+    pub fn check_ack_timeout(&mut self, now: Instant) {
+        if self.in_flight.is_some()
+            && let Some(at) = self.written_at
+            && now.duration_since(at) > ACK_TIMEOUT
+        {
+            tracing::warn!("no frame ack from terminal after {ACK_TIMEOUT:?}; continuing");
+            self.in_flight = None;
+            self.written_at = None;
+            self.frame_done_due = true;
+        }
+    }
+
+    /// The previous frame is on screen (or was skipped): returns true once.
+    pub fn take_frame_done(&mut self) -> bool {
+        std::mem::take(&mut self.frame_done_due)
+    }
+
+    /// Nothing in flight, nothing queued, and the frame interval has passed.
+    pub fn ready(&self, now: Instant) -> bool {
+        self.in_flight.is_none() && self.writer.pending() == 0 && now >= self.last_frame + self.frame_interval()
     }
 
     /// At shutdown: if the last frame's ack query reached the terminal, wait
@@ -189,20 +181,16 @@ impl TermBackend {
         }
     }
 
-    /// Set the terminal's mouse pointer shape (OSC 22) to match the client's.
+    /// Set the terminal's mouse pointer shape (OSC 22, a CSS cursor name).
     /// Only the latest shape is kept; it is sent when the writer is idle.
-    pub fn set_pointer_shape(&mut self, image: &CursorImageStatus) {
-        let name = match image {
-            CursorImageStatus::Named(icon) => icon.name(),
-            _ => "default",
-        };
+    pub fn set_pointer_shape(&mut self, name: &'static str) {
         if name != self.pointer_shape {
             self.pointer_shape = name;
             self.pointer_shape_dirty = true;
         }
     }
 
-    fn send_pointer_shape(&mut self) {
+    pub fn send_pointer_shape(&mut self) {
         if self.pointer_shape_dirty && self.writer.pending() == 0 {
             self.pointer_shape_dirty = false;
             self.writer.push(format!("\x1b]22;{}\x1b\\", self.pointer_shape).into_bytes());
@@ -223,9 +211,9 @@ impl TermBackend {
         }
     }
 
+    /// The terminal changed size; the next frame is sent whole.
     pub fn resized(&mut self, size: (u32, u32)) {
         self.size = size;
-        self.fb = None;
         self.full_pending = true;
         self.needs_redraw = true;
     }
@@ -244,7 +232,7 @@ impl TermBackend {
             if let Some(at) = self.written_at {
                 min((at + ACK_TIMEOUT).saturating_duration_since(Instant::now()));
             }
-        } else if self.frame_callbacks_due {
+        } else if self.frame_done_due {
             min(Duration::ZERO);
         } else if self.needs_redraw && self.writer.pending() == 0 {
             // (While the writer is busy, its writable source wakes us.)
@@ -252,202 +240,73 @@ impl TermBackend {
         }
         t
     }
-}
 
-impl State {
-    /// Called once per event-loop iteration.
-    pub fn tick(&mut self) {
-        let now = Instant::now();
-        let term = &mut self.term;
-
-        let flush_input = term.parser.pending_timeout().is_some_and(|t| now.duration_since(term.last_input) >= t);
-        if flush_input {
-            let mut evs = Vec::new();
-            term.parser.flush_timeout(&mut evs);
-            for ev in evs {
-                self.handle_term_event(ev);
-            }
-        }
-        let term = &mut self.term;
-
-        if term.in_flight.is_some()
-            && let Some(at) = term.written_at
-                && now.duration_since(at) > ACK_TIMEOUT {
-                    tracing::warn!("no frame ack from terminal after {ACK_TIMEOUT:?}; continuing");
-                    term.in_flight = None;
-                    term.written_at = None;
-                    term.frame_callbacks_due = true;
-                }
-
-        if term.frame_callbacks_due {
-            term.frame_callbacks_due = false;
-            self.frame_done();
-        }
-
-        self.term.send_pointer_shape();
-
-        let term = &self.term;
-        let ready = term.in_flight.is_none()
-            && term.writer.pending() == 0
-            && now >= term.last_frame + term.frame_interval();
-        if term.needs_redraw && ready {
-            self.render_frame();
-        }
-
-        self.space.refresh();
-        self.popups.cleanup();
+    /// A guest starts rendering a frame.
+    pub fn begin_frame(&mut self) {
+        self.needs_redraw = false;
+        self.last_frame = Instant::now();
     }
 
-    /// The previous frame is on screen: notify clients.
-    fn frame_done(&mut self) {
-        let time = self.clock.now();
-        if let Some(mut fb) = self.term.pending_feedback.take() {
-            self.term.seq += 1;
-            fb.presented::<_, Monotonic>(
-                time,
-                Refresh::Fixed(self.term.frame_interval()),
-                self.term.seq,
-                wp_presentation_feedback::Kind::empty(),
-            );
+    /// Queue a frame: `pixels` is an XRGB8888 image of `size` with a row
+    /// stride of `stride_px` pixels, and `damage` the parts that changed since
+    /// the previous frame. The whole image is sent instead when the terminal
+    /// was resized, the image size changed or nothing was sent yet.
+    ///
+    /// Returns false if there was nothing to send; the frame then counts as
+    /// done right away.
+    pub fn submit_frame(&mut self, pixels: &[u32], stride_px: usize, size: (u32, u32), damage: Vec<Rect>) -> bool {
+        let (w, h) = size;
+        let full = self.full_pending || self.image_size != Some(size);
+        if w == 0 || h == 0 || pixels.len() < stride_px * (h as usize - 1) + w as usize {
+            tracing::warn!(?size, stride_px, len = pixels.len(), "ignoring malformed frame");
+            self.frame_done_due = true;
+            return false;
         }
-        let output = self.output.clone();
-        let elapsed = self.start_time.elapsed();
-        for window in self.space.elements() {
-            window.send_frame(&output, elapsed, Some(Duration::ZERO), |_, _| Some(output.clone()));
-        }
-    }
-
-    fn render_frame(&mut self) {
-        let term = &mut self.term;
-        term.needs_redraw = false;
-        term.last_frame = Instant::now();
-        let (w, h) = term.size;
-
-        let mut age = 1;
-        if term.fb.is_none() {
-            match term.renderer.create_buffer(
-                smithay::backend::allocator::Fourcc::Xrgb8888,
-                (w as i32, h as i32).into(),
-            ) {
-                Ok(img) => term.fb = Some(img),
-                Err(e) => {
-                    tracing::error!("failed to create framebuffer: {e}");
-                    return;
-                }
-            }
-            term.damage_tracker = Some(OutputDamageTracker::from_output(&self.output));
-            age = 0;
-        }
-
-        let fb_img = term.fb.as_mut().unwrap();
-        let tracker = term.damage_tracker.as_mut().unwrap();
-        let mut target = match term.renderer.bind(fb_img) {
-            Ok(t) => t,
-            Err(e) => {
-                tracing::error!("bind failed: {e}");
-                return;
-            }
-        };
-        let result = render_output::<_, WaylandSurfaceRenderElement<PixmanRenderer>, _, _>(
-            &self.output,
-            &mut term.renderer,
-            &mut target,
-            1.0,
-            age,
-            [&self.space],
-            &[],
-            tracker,
-            CLEAR_COLOR,
-        );
-        drop(target);
-        let result = match result {
-            Ok(r) => r,
-            Err(e) => {
-                tracing::error!("render failed: {e:?}");
-                return;
-            }
-        };
-
-        let damage: Vec<Rect> = result
-            .damage
-            .map(|d| {
-                d.iter()
-                    .filter_map(|r| {
-                        let x0 = r.loc.x.clamp(0, w as i32) as u32;
-                        let y0 = r.loc.y.clamp(0, h as i32) as u32;
-                        let x1 = (r.loc.x + r.size.w).clamp(0, w as i32) as u32;
-                        let y1 = (r.loc.y + r.size.h).clamp(0, h as i32) as u32;
-                        (x1 > x0 && y1 > y0).then(|| Rect::new(x0, y0, x1 - x0, y1 - y0))
-                    })
-                    .collect()
+        let damage: Vec<Rect> = damage
+            .into_iter()
+            .filter_map(|r| {
+                let (x1, y1) = ((r.x + r.w).min(w), (r.y + r.h).min(h));
+                (x1 > r.x && y1 > r.y).then(|| Rect::new(r.x, r.y, x1 - r.x, y1 - r.y))
             })
-            .unwrap_or_default();
-
-        // Presentation feedback for everything we just drew.
-        let mut feedback = OutputPresentationFeedback::new(&self.output);
-        for window in self.space.elements() {
-            window.take_presentation_feedback(
-                &mut feedback,
-                |_, _| Some(self.output.clone()),
-                |surface, _| surface_presentation_feedback_flags_from_states(surface, &result.states),
-            );
+            .collect();
+        if !full && damage.is_empty() {
+            // Nothing visible changed; let the guest continue right away.
+            self.frame_done_due = true;
+            return false;
         }
-
-        let term = &mut self.term;
-        if !term.full_pending && damage.is_empty() {
-            // Nothing visible changed; let clients continue right away.
-            let mut feedback = feedback;
-            feedback.presented::<_, Monotonic>(
-                self.clock.now(),
-                Refresh::Fixed(term.frame_interval()),
-                term.seq,
-                wp_presentation_feedback::Kind::empty(),
-            );
-            term.frame_callbacks_due = true;
-            return;
-        }
-        if let Some(mut old) = term.pending_feedback.replace(feedback) {
-            old.discarded();
-        }
-
-        let fb_img = term.fb.as_ref().unwrap();
-        let stride_px = fb_img.stride() / 4;
-        let pixels: &[u32] =
-            unsafe { std::slice::from_raw_parts(fb_img.data(), stride_px * fb_img.height()) };
 
         let mut segs: Vec<Vec<u8>> = Vec::new();
         segs.push(b"\x1b[?2026h".to_vec());
         let rects;
-        if term.full_pending {
-            if term.image_live {
-                segs.push(kitty::delete(term.image_id));
+        if full {
+            if self.image_size.is_some() {
+                segs.push(kitty::delete(self.image_id));
             }
             segs.push(b"\x1b[2J\x1b[H".to_vec());
-            let full = Rect::new(0, 0, w, h);
-            kitty::xrgb_to_rgb(pixels, stride_px, full, &mut term.rgb);
-            let z = kitty::zlib(&term.rgb, term.zlib_level);
-            kitty::transmit_and_place(term.image_id, w, h, &z, &mut segs);
-            term.full_pending = false;
-            term.image_live = true;
-            term.stats.full_frames += 1;
+            kitty::xrgb_to_rgb(pixels, stride_px, Rect::new(0, 0, w, h), &mut self.rgb);
+            let z = kitty::zlib(&self.rgb, self.zlib_level);
+            kitty::transmit_and_place(self.image_id, w, h, &z, &mut segs);
+            self.full_pending = false;
+            self.image_size = Some(size);
+            self.stats.full_frames += 1;
             rects = 1;
         } else {
             let merged = kitty::merge_rects(damage, MAX_RECTS);
             rects = merged.len();
             for r in merged {
-                kitty::encode_patches(term.image_id, pixels, stride_px, r, term.zlib_level, &mut term.rgb, &mut segs);
+                kitty::encode_patches(self.image_id, pixels, stride_px, r, self.zlib_level, &mut self.rgb, &mut segs);
             }
         }
         segs.push(b"\x1b[?2026l".to_vec());
-        term.ack_seq = term.ack_seq.wrapping_add(1);
-        let ack_id = ACK_ID_BASE | term.ack_seq as u32;
+        self.ack_seq = self.ack_seq.wrapping_add(1);
+        let ack_id = ACK_ID_BASE | self.ack_seq as u32;
         segs.push(kitty::query(ack_id));
 
         let bytes: usize = segs.iter().map(|s| s.len()).sum();
-        term.stats.frames += 1;
-        term.stats.frame_bytes += bytes as u64;
-        term.stats.last_frame_bytes = bytes;
-        tracing::debug!(frame = term.stats.frames, rects, bytes, "frame queued");
+        self.stats.frames += 1;
+        self.stats.frame_bytes += bytes as u64;
+        self.stats.last_frame_bytes = bytes;
+        tracing::debug!(frame = self.stats.frames, rects, bytes, "frame queued");
         if tracing::enabled!(tracing::Level::TRACE) {
             for seg in &segs {
                 if seg.starts_with(b"\x1b_G") {
@@ -457,22 +316,10 @@ impl State {
             }
         }
 
-        term.writer.extend(segs);
-        term.in_flight = Some(ack_id);
-        term.written_at = None;
-        term.kick_writer();
-    }
-
-    /// The terminal size changed (in pixels).
-    pub fn apply_resize(&mut self, w: u32, h: u32) {
-        if w == 0 || h == 0 || (w, h) == self.term.size {
-            return;
-        }
-        tracing::info!("output resized to {w}x{h}");
-        self.term.resized((w, h));
-        let mode = Mode { size: (w as i32, h as i32).into(), refresh: self.term.refresh_mhz() };
-        self.output.change_current_state(Some(mode), None, None, None);
-        self.output.set_preferred(mode);
-        self.reconfigure_all();
+        self.writer.extend(segs);
+        self.in_flight = Some(ack_id);
+        self.written_at = None;
+        self.kick_writer();
+        true
     }
 }

@@ -1,17 +1,18 @@
 //! Compositor state: the Smithay protocol states, the window space and the
 //! terminal backend, all in one struct driven by a calloop event loop.
 
-use std::collections::HashSet;
 use std::ffi::OsString;
 use std::sync::Arc;
 use std::time::Instant;
 
 use smithay::{
-    desktop::{PopupManager, Space, Window, WindowSurfaceType},
+    backend::renderer::{damage::OutputDamageTracker, pixman::PixmanRenderer},
+    desktop::{PopupManager, Space, Window, WindowSurfaceType, utils::OutputPresentationFeedback},
     input::{Seat, SeatState, keyboard::XkbConfig, pointer::CursorImageStatus},
     output::{Mode, Output, PhysicalProperties, Scale, Subpixel},
     reexports::{
         calloop::{Interest, LoopHandle, LoopSignal, Mode as CMode, PostAction, generic::Generic},
+        pixman,
         wayland_server::{
             Display, DisplayHandle,
             backend::{ClientData, ClientId, DisconnectReason},
@@ -39,6 +40,7 @@ use smithay::{
 };
 
 use crate::backend::TermBackend;
+use crate::guest::Core;
 
 #[allow(dead_code)] // protocol states are kept alive here; some are never read
 pub struct State {
@@ -47,7 +49,6 @@ pub struct State {
     pub socket_name: OsString,
     pub display_handle: DisplayHandle,
     pub loop_handle: LoopHandle<'static, State>,
-    pub loop_signal: LoopSignal,
 
     pub space: Space<Window>,
     pub popups: PopupManager,
@@ -74,14 +75,13 @@ pub struct State {
     pub seat: Seat<State>,
     pub cursor_status: CursorImageStatus,
 
-    /// evdev keycodes currently held down (as seen by clients).
-    pub pressed_keys: HashSet<u32>,
-    pub term: TermBackend,
-    pub child_pid: Option<i32>,
-    pub exit_code: Option<i32>,
-    pub quit_requested: bool,
-    /// Map keys by physical position (guest keymap matches the local one).
-    pub prefer_base_layout: bool,
+    pub core: Core,
+    pub renderer: PixmanRenderer,
+    pub fb: Option<pixman::Image<'static, 'static>>,
+    pub damage_tracker: Option<OutputDamageTracker>,
+    /// Presentation feedback for the frame in flight.
+    pub pending_feedback: Option<OutputPresentationFeedback>,
+    pub present_seq: u64,
 }
 
 pub struct Options {
@@ -166,7 +166,6 @@ impl State {
             socket_name,
             display_handle: dh,
             loop_handle,
-            loop_signal,
             space,
             popups: PopupManager::default(),
             output,
@@ -189,17 +188,17 @@ impl State {
             xdg_toplevel_icon_manager,
             seat,
             cursor_status: CursorImageStatus::default_named(),
-            pressed_keys: HashSet::new(),
-            term,
-            child_pid: None,
-            exit_code: None,
-            quit_requested: false,
-            prefer_base_layout: opts.xkb_layout != "us",
+            core: Core::new(term, loop_signal, opts.xkb_layout != "us"),
+            renderer: PixmanRenderer::new()?,
+            fb: None,
+            damage_tracker: None,
+            pending_feedback: None,
+            present_seq: 0,
         })
     }
 
     pub fn output_size(&self) -> Size<i32, Logical> {
-        (self.term.size.0 as i32, self.term.size.1 as i32).into()
+        (self.core.term.size.0 as i32, self.core.term.size.1 as i32).into()
     }
 
     pub fn surface_under(&self, pos: Point<f64, Logical>) -> Option<(WlSurface, Point<f64, Logical>)> {

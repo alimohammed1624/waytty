@@ -129,6 +129,33 @@ pub fn launch(desktop: Option<Desktop>, command: &[OsString], isolate: bool) -> 
     Ok(Launch { argv, env })
 }
 
+impl Launch {
+    /// The child command: its own session and process group (so it never
+    /// touches our terminal and is stopped as a whole), output to `log`, and
+    /// no blocked signals.
+    pub fn command(&self, log: &File) -> anyhow::Result<std::process::Command> {
+        use std::os::unix::process::CommandExt;
+        let mut cmd = std::process::Command::new(&self.argv[0]);
+        cmd.args(&self.argv[1..])
+            .envs(self.env.iter().map(|(k, v)| (k, v)))
+            .env_remove("WAYLAND_SOCKET")
+            .env_remove("DISPLAY")
+            .stdin(std::process::Stdio::null())
+            .stdout(log.try_clone()?)
+            .stderr(log.try_clone()?);
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                let mut set: libc::sigset_t = std::mem::zeroed();
+                libc::sigemptyset(&mut set);
+                libc::pthread_sigmask(libc::SIG_SETMASK, &set, std::ptr::null_mut());
+                Ok(())
+            });
+        }
+        Ok(cmd)
+    }
+}
+
 fn find_in_path(prog: &OsStr) -> Option<PathBuf> {
     if prog.as_encoded_bytes().contains(&b'/') {
         return Path::new(prog).is_file().then(|| PathBuf::from(prog));
