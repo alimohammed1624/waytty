@@ -195,9 +195,9 @@ fn is_newer(latest: &str, current: &str) -> bool {
 fn download(url: &str, dest: &Path) -> anyhow::Result<()> {
     let t = DOWNLOAD_TIMEOUT.to_string();
     let status = if session::find_in_path("curl".as_ref()).is_some() {
-        Command::new("curl").args(["-fsSL", "--max-time", &t, "-o"]).arg(dest).arg(url).stdin(Stdio::null()).status()
+        Command::new("curl").args(["-fsSL", "--max-time", &t, "-o"]).arg(dest).arg(url).stdin(Stdio::null()).stderr(Stdio::null()).status()
     } else {
-        Command::new("wget").args(["-q", "-T", &t, "-t", "1", "-O"]).arg(dest).arg(url).stdin(Stdio::null()).status()
+        Command::new("wget").args(["-q", "-T", &t, "-t", "1", "-O"]).arg(dest).arg(url).stdin(Stdio::null()).stderr(Stdio::null()).status()
     }
     .context("running the downloader")?;
     if !status.success() {
@@ -247,7 +247,16 @@ fn install_in(base: &str, target: &str, version: &str, exe: &Path, work: &Path) 
     if got != want {
         bail!("sha256 mismatch for {name}.tar.gz: expected {want}, got {got}");
     }
-    let status = Command::new("tar").arg("-xzf").arg(&tarball).arg("-C").arg(work).status().context("running tar")?;
+    // Nothing may reach the terminal: errors only go to the log.
+    let status = Command::new("tar")
+        .arg("-xzf")
+        .arg(&tarball)
+        .arg("-C")
+        .arg(work)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .context("running tar")?;
     if !status.success() {
         bail!("unpacking {name}.tar.gz failed ({status})");
     }
