@@ -13,6 +13,7 @@ mod session;
 mod state;
 mod tty;
 mod writer;
+mod xkb_fallback;
 
 use std::ffi::OsString;
 use std::os::fd::AsRawFd;
@@ -43,7 +44,9 @@ enum GraphicsMode {
 
 /// A Wayland compositor that renders to the terminal using the kitty graphics
 /// protocol. Spawns COMMAND (or the --desktop preset) with WAYLAND_DISPLAY
-/// pointing at it and exits when it exits; `--desktop gnome` instead runs
+/// pointing at it and exits when it exits. With neither, runs the desktop
+/// chosen by the installer, else the first installed of labwc, sway, kde,
+/// gnome and weston; `--desktop gnome` instead runs
 /// GNOME Shell headless and shows it through its remote-desktop API. Press
 /// Ctrl+Alt+Shift+Q to quit.
 #[derive(ClapParser, Debug)]
@@ -53,10 +56,12 @@ enum GraphicsMode {
     about,
     long_about = None,
     trailing_var_arg = true,
-    after_help = "Press Ctrl+Alt+Shift+Q to quit. Examples: waytty --desktop kde, waytty -- labwc"
+    after_help = "Press Ctrl+Alt+Shift+Q to quit. Examples: waytty, waytty --desktop kde, waytty -- labwc"
 )]
 struct Cli {
-    /// Run a desktop preset instead of COMMAND.
+    /// Run a desktop preset instead of COMMAND [default: the one in
+    /// ~/.config/waytty/desktop, else the first installed of labwc, sway,
+    /// kde, gnome, weston].
     #[arg(long, value_enum, conflicts_with = "command")]
     desktop: Option<Desktop>,
 
@@ -111,7 +116,7 @@ struct Cli {
     no_wlr_env: bool,
 
     /// Command to run inside waytty, e.g. `labwc`.
-    #[arg(required_unless_present = "desktop", num_args = 1.., value_name = "COMMAND")]
+    #[arg(num_args = 1.., value_name = "COMMAND")]
     command: Vec<OsString>,
 }
 
@@ -165,8 +170,12 @@ fn run(cli: Cli, cleanup: &mut Cleanup) -> anyhow::Result<i32> {
     // A second GNOME on the user's own config would share dconf, GOA,
     // Evolution and Tracker data with their real session, so GNOME is
     // isolated by default.
-    let isolate = if cli.desktop == Some(Desktop::Gnome) { !cli.no_isolate } else { cli.isolate };
-    let mut launch = session::launch(cli.desktop, &cli.command, isolate)?;
+    let desktop = match cli.desktop {
+        None if cli.command.is_empty() => Some(session::default_desktop()?),
+        d => d,
+    };
+    let isolate = if desktop == Some(Desktop::Gnome) { !cli.no_isolate } else { cli.isolate };
+    let mut launch = session::launch(desktop, &cli.command, isolate)?;
     cleanup.private_runtime = session::ensure_runtime_dir()?;
 
     let (log_path, exclusive) = match &cli.log {
@@ -196,7 +205,7 @@ fn run(cli: Cli, cleanup: &mut Cleanup) -> anyhow::Result<i32> {
         max_fps: cli.max_fps,
         isolate,
     };
-    if cli.desktop == Some(Desktop::Gnome) {
+    if desktop == Some(Desktop::Gnome) {
         require_libpipewire()?;
         cleanup.gnome_runtime = Some(gnome::prepare(&mut launch, &gnome_opts)?);
     }
@@ -261,7 +270,7 @@ fn run(cli: Cli, cleanup: &mut Cleanup) -> anyhow::Result<i32> {
     term.writer.push(setup);
 
     let mut child = launch.command(&child_log)?;
-    if cli.desktop == Some(Desktop::Gnome) {
+    if desktop == Some(Desktop::Gnome) {
         return gnome::run(term, signals, child, &gnome_opts);
     }
 

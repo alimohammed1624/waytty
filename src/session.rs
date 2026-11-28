@@ -23,6 +23,9 @@ pub enum Desktop {
     /// GNOME Shell, run headless and viewed over its remote-desktop API
     /// (isolated unless --no-isolate; needs pipewire and wireplumber).
     Gnome,
+    /// Weston with its desktop shell (the installer's choice where labwc
+    /// isn't packaged).
+    Weston,
 }
 
 impl Desktop {
@@ -32,8 +35,52 @@ impl Desktop {
             Desktop::Sway => "sway",
             Desktop::Kde => "kde",
             Desktop::Gnome => "gnome",
+            Desktop::Weston => "weston",
         }
     }
+
+    /// The programs the preset runs.
+    fn programs(self) -> &'static [&'static str] {
+        match self {
+            Desktop::Labwc => &["labwc"],
+            Desktop::Sway => &["sway"],
+            Desktop::Kde => &["dbus-run-session", "startplasma-wayland"],
+            Desktop::Gnome => crate::gnome::REQUIRED_PROGRAMS,
+            Desktop::Weston => &["weston"],
+        }
+    }
+
+    /// The first of the preset's programs that isn't in PATH, if any.
+    fn missing_program(self) -> Option<&'static str> {
+        self.programs().iter().copied().find(|p| find_in_path(OsStr::new(p)).is_none())
+    }
+}
+
+/// The desktop to run when neither `--desktop` nor a command is given: the
+/// one the installer recorded in `${XDG_CONFIG_HOME:-~/.config}/waytty/desktop`
+/// if it is installed, else the first installed of labwc, sway, kde, gnome,
+/// weston.
+pub fn default_desktop() -> anyhow::Result<Desktop> {
+    let chosen = config_dir()
+        .and_then(|d| std::fs::read_to_string(d.join("desktop")).ok())
+        .and_then(|s| Desktop::from_str(s.trim(), true).ok());
+    chosen
+        .into_iter()
+        .chain(Desktop::value_variants().iter().copied())
+        .find(|d| d.missing_program().is_none())
+        .context(
+            "no desktop installed (labwc, sway, kde, gnome or weston); install one, e.g. by \
+             rerunning: curl -fsSL https://raw.githubusercontent.com/alimohammed1624/waytty/main/install.sh | sh",
+        )
+}
+
+/// `${XDG_CONFIG_HOME:-~/.config}/waytty`.
+fn config_dir() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| Path::new(v).is_absolute())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
+    Some(base.join("waytty"))
 }
 
 /// What to run, and the extra environment for it.
@@ -74,6 +121,8 @@ pub fn launch(desktop: Option<Desktop>, command: &[OsString], isolate: bool) -> 
         Some(Desktop::Gnome) => crate::gnome::argv(),
         Some(Desktop::Labwc) => vec!["labwc".into()],
         Some(Desktop::Sway) => vec!["sway".into()],
+        // Weston picks its Wayland backend by itself when nested.
+        Some(Desktop::Weston) => vec!["weston".into(), "--use-pixman".into()],
         Some(Desktop::Kde) => {
             // Plasma's default boot hands the session to the systemd user
             // manager, which is shared with the real machine's session and
@@ -97,15 +146,8 @@ pub fn launch(desktop: Option<Desktop>, command: &[OsString], isolate: bool) -> 
     }
     if let Some(d) = desktop {
         // Friendly error before the terminal is touched.
-        let needed: &[&str] = match d {
-            Desktop::Kde => &["dbus-run-session", "startplasma-wayland"],
-            Desktop::Gnome => crate::gnome::REQUIRED_PROGRAMS,
-            _ => &[],
-        };
-        for prog in needed.iter().map(OsStr::new).chain(std::iter::once(argv[0].as_os_str())) {
-            if find_in_path(prog).is_none() {
-                bail!("--desktop {}: `{}` is not installed (not found in PATH)", d.name(), prog.to_string_lossy());
-            }
+        if let Some(prog) = d.missing_program() {
+            bail!("--desktop {}: `{prog}` is not installed (not found in PATH)", d.name());
         }
     }
     if isolate {

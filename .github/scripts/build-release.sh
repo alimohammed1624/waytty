@@ -7,15 +7,21 @@
 # does not link it: an Implib.so stub (static archive of trampolines) stands
 # in for -lpipewire-0.3 and dlopens libpipewire-0.3.so.0 on first use. main.rs
 # loads it explicitly before the GNOME path so a missing library is a clean
-# error rather than an abort. pixman is linked statically; libxkbcommon stays
-# a runtime dependency (it also needs the xkeyboard-config data files).
+# error rather than an abort. pixman and libxkbcommon are linked statically
+# (libxkbcommon built here from a pinned release), and src/xkb_fallback.rs
+# embeds a US keymap for machines without the XKB data files, so the binary
+# needs nothing beyond glibc.
 #
-# Needs: cargo, cc, ar, readelf, python3, curl, pkg-config and the -dev
-# packages listed in .github/workflows/release.yml.
+# Needs: cargo, cc, ar, readelf, python3, curl, pkg-config, meson, ninja,
+# bison and the -dev packages listed in .github/workflows/release.yml.
 set -eu
 
 version=${1:?usage: build-release.sh VERSION [OUTDIR]}
 outdir=${2:-dist}
+
+# Pinned libxkbcommon (https://github.com/xkbcommon/libxkbcommon), MIT licensed.
+xkb_ver=1.13.1
+xkb_sha256=aeb951964c2f7ecc08174cb5517962d157595e9e3f38fc4a130b91dc2f9fec18
 
 # Pinned Implib.so (https://github.com/yugr/Implib.so), MIT licensed.
 implib_rev=a3e167cf978a5b8a38ec0f710d8c4331e8dcdd9a
@@ -84,6 +90,25 @@ export SYSTEM_DEPS_LIBPIPEWIRE_SEARCH_NATIVE="$work"
 # the system ones, -lpixman-1 resolves to the archive.
 pixman_libdir=$(pkg-config --variable=libdir pixman-1)
 ln -s "$pixman_libdir/libpixman-1.a" "$work/libpixman-1.a"
+
+# 4. Static libxkbcommon, found the same way. It reads the XKB data from the
+# usual /usr/share/X11/xkb when present; without it src/xkb_fallback.rs
+# supplies a compiled US keymap.
+curl -fsSL -o "$work/xkbcommon.tar.gz" \
+    "https://github.com/xkbcommon/libxkbcommon/archive/refs/tags/xkbcommon-$xkb_ver.tar.gz"
+echo "$xkb_sha256  $work/xkbcommon.tar.gz" | sha256sum -c -
+tar -xzf "$work/xkbcommon.tar.gz" -C "$work"
+xkb_src=$work/libxkbcommon-xkbcommon-$xkb_ver
+meson setup "$work/xkb-build" "$xkb_src" --buildtype=release -Db_ndebug=true \
+    -Ddefault_library=static -Db_staticpic=true \
+    -Denable-tools=false -Denable-x11=false -Denable-wayland=false \
+    -Denable-xkbregistry=false -Denable-docs=false -Denable-bash-completion=false \
+    -Dxkb-config-root=/usr/share/X11/xkb -Dx-locale-root=/usr/share/X11/locale \
+    -Dxkb-config-extra-path=/etc/xkb \
+    -Dxkb-config-unversioned-extensions-path=/usr/share/xkeyboard-config.d \
+    -Dxkb-config-versioned-extensions-path=/usr/share/xkeyboard-config-2.d
+ninja -C "$work/xkb-build" libxkbcommon.a
+ln -s "$work/xkb-build/libxkbcommon.a" "$work/libxkbcommon.a"
 export RUSTFLAGS="${RUSTFLAGS:-} -L native=$work"
 
 cargo build --release --locked
@@ -91,14 +116,15 @@ cargo build --release --locked
 bin=$target_dir/release/waytty
 needed=$(readelf -d "$bin" | sed -n 's/.*Shared library: \[\(.*\)\]/\1/p')
 echo "DT_NEEDED:"; echo "$needed" | sed 's/^/  /'
-if echo "$needed" | grep -Eq 'pipewire|pixman'; then
-    echo "error: release binary must not link libpipewire or libpixman" >&2
+unexpected=$(echo "$needed" | grep -Ev '^(libc\.so\.6|libm\.so\.6|libgcc_s\.so\.1|ld-linux-[a-z0-9_-]+\.so\.[0-9])$' || true)
+if [ -n "$unexpected" ]; then
+    echo "error: release binary must only need glibc-level libraries, not:" "$unexpected" >&2
     exit 1
 fi
 glibc=$(objdump -T "$bin" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)
 echo "highest glibc symbol version: $glibc"
 
-# 4. Package.
+# 5. Package.
 name=waytty-$version-$target
 stage=$work/$name
 mkdir -p "$stage"
@@ -106,6 +132,7 @@ cp "$bin" "$stage/waytty"
 strip --strip-debug "$stage/waytty"
 cp README.md LICENSE-MIT LICENSE-APACHE "$stage/"
 cp "$work/Implib.so-$implib_rev/LICENSE.txt" "$stage/LICENSE-Implib.so.txt"
+cp "$xkb_src/LICENSE" "$stage/LICENSE-libxkbcommon.txt"
 tar -czf "$outdir/$name.tar.gz" -C "$work" "$name"
 (cd "$outdir" && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
 echo "built $outdir/$name.tar.gz"

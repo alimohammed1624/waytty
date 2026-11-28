@@ -132,7 +132,12 @@ impl State {
             opts.repeat_delay,
             opts.repeat_rate,
         )
-        .map_err(|e| anyhow::anyhow!("failed to set up keyboard: {e:?}"))?;
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "failed to set up the keyboard: {e:?} (is the --xkb-* keymap valid, and are the XKB \
+                 data files installed? Only the default `us` keymap works without them)"
+            )
+        })?;
         seat.add_pointer();
 
         let (w, h) = term.size;

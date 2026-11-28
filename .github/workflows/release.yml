@@ -26,8 +26,8 @@ jobs:
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             build-essential pkg-config clang libclang-dev python3 curl ca-certificates git \
-            libwayland-dev libxkbcommon-dev libpixman-1-dev
-      - uses: actions/checkout@v4
+            meson ninja-build bison libwayland-dev libpixman-1-dev
+      - uses: actions/checkout@v7
       - name: Install Rust
         run: |
           curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
@@ -41,9 +41,10 @@ jobs:
       - name: Smoke test
         run: |
           tar -xzf dist/waytty-*.tar.gz -C /tmp
+          ldd /tmp/waytty-*/waytty
           /tmp/waytty-*/waytty --version
           /tmp/waytty-*/waytty --help >/dev/null
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.target }}
           path: dist/*
@@ -54,7 +55,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
@@ -69,12 +70,17 @@ jobs:
           curl -fsSL https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/main/install.sh | sh
           \`\`\`
 
+          Then run \`waytty\` from kitty (or another terminal with the kitty graphics
+          protocol). The installer puts \`waytty\` on your PATH and, if no desktop is
+          installed, installs labwc and foot.
+
           Or download a tarball below, check it against its \`.sha256\` file and put
           \`waytty\` on your PATH.
 
           Prebuilt for Linux x86_64 and aarch64 with glibc 2.34 or newer (Ubuntu 22.04+,
-          Debian 12+, Fedora 35+). Runtime dependency: libxkbcommon (\`libxkbcommon0\` on
-          Debian/Ubuntu). \`--desktop gnome\` also needs libpipewire-0.3, which is loaded
+          Debian 12+, Fedora 35+, Arch). The binary needs only glibc: libxkbcommon and
+          Pixman are linked in, and a US keymap is built in for machines without the
+          XKB data. \`--desktop gnome\` also needs libpipewire-0.3, which is loaded
           only when that desktop is used. macOS and other systems work as clients only;
           see #1 for running a Mac as the server.
           EOF

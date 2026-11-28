@@ -5,7 +5,7 @@ A Wayland compositor whose output is your terminal.
 waytty draws every frame into the terminal you're sitting in, using the
 [kitty graphics protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/).
 Keyboard and mouse input come from the same terminal. SSH from kitty into a
-headless Linux box, run `waytty --desktop labwc` (or `sway`, `kde` or
+headless Linux box, run `waytty` (or `waytty --desktop sway`, `kde` or
 `gnome`), and you get a whole desktop inside the terminal window. It's a remote desktop without VNC: one SSH
 connection, no extra ports, no client app.
 
@@ -42,17 +42,46 @@ GNOME (overview, search, foot, a click, a resize, quit):
 
 ## Install
 
+On the Linux machine you want the desktop of:
+
 ```sh
 curl -fsSL https://raw.githubusercontent.com/alimohammed1624/waytty/main/install.sh | sh
 ```
 
-This downloads the latest [release](https://github.com/alimohammed1624/waytty/releases),
-checks its sha256 and installs `waytty` to `~/.local/bin`, without sudo. It
-then tells you about any missing runtime libraries and the command to install
-them. Set `WAYTTY_VERSION=v0.1.0` to pin a release or `WAYTTY_INSTALL_DIR` to
-install elsewhere, e.g. `curl -fsSL ... | WAYTTY_VERSION=v0.1.0 sh`.
+Then, from kitty (or another terminal with the kitty graphics protocol),
+usually over SSH:
 
-### Supported platforms
+```sh
+waytty
+```
+
+That's it. Quit with <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>Q</kbd>.
+
+<details>
+<summary>Details: what the installer does, options, platforms</summary>
+
+The installer downloads the latest
+[release](https://github.com/alimohammed1624/waytty/releases), checks its
+sha256 and installs `waytty` to `/usr/local/bin`, using sudo if you aren't
+root (it says why and asks first; the prompt reads from your terminal). If
+there's no sudo, or you decline, it installs to `~/.local/bin` and adds that
+to `PATH` in `~/.profile` (and `~/.bashrc`/`~/.zshrc` if you have them).
+
+If none of labwc, sway, KDE Plasma, GNOME or Weston is installed, it
+installs labwc and foot with apt, dnf, pacman or zypper (Weston where labwc
+isn't packaged, such as Ubuntu 22.04 and Debian 12), and records the choice in
+`~/.config/waytty/desktop`. Without root or sudo it skips this and says what
+to install. `waytty` with no arguments runs the recorded desktop, or else the
+first installed of labwc, sway, kde, gnome and weston.
+
+| Variable | Effect |
+| --- | --- |
+| `WAYTTY_VERSION=v0.1.1` | Install that release instead of the latest |
+| `WAYTTY_INSTALL_DIR=DIR` | Install the binary to `DIR` |
+| `WAYTTY_DESKTOP=labwc\|sway\|kde\|gnome\|weston\|none` | Desktop to install (`kde` installs the Plasma workspace and KWin; `gnome` installs gnome-shell, PipeWire, WirePlumber, dconf and dbus) |
+| `WAYTTY_NO_SUDO=1` | Never use sudo |
+
+For example: `curl -fsSL ... | WAYTTY_DESKTOP=sway sh`.
 
 | Platform | Status |
 | --- | --- |
@@ -66,18 +95,17 @@ Your local machine only needs a terminal with the kitty graphics protocol,
 so a Mac works fine as the client. Running a Mac as the server is tracked in
 [issue #1](https://github.com/alimohammed1624/waytty/issues/1).
 
-Runtime dependencies: `libxkbcommon` and its XKB data (Debian/Ubuntu:
-`libxkbcommon0`, which pulls in `xkb-data`). Pixman is linked in statically.
-`--desktop gnome` also needs `libpipewire-0.3` (Debian/Ubuntu:
-`libpipewire-0.3-0`), but the release binaries load it only when you use that
-desktop, so other desktops run without PipeWire installed.
+The release binary needs only glibc. libxkbcommon and Pixman are linked in,
+and a compiled US keymap is built in for machines without the XKB data files
+(other `--xkb-layout`s need them: `xkb-data` or `xkeyboard-config`).
+`--desktop gnome` also needs `libpipewire-0.3`, which the release binary
+loads only when you use that desktop.
 
-### Desktops to run
+Any wlroots compositor should work as a desktop, through `waytty -- COMMAND`.
+GNOME needs `gnome-shell` (tested with 51), `pipewire`, `wireplumber`,
+`dconf` and `dbus-run-session`; see [GNOME](#gnome).
 
-To run a desktop you also need a nested compositor, such as `labwc`, `sway`
-(any wlroots compositor should work) or KDE Plasma 6, plus some apps, such as
-`foot`. GNOME needs `gnome-shell` (tested with 51), `pipewire`,
-`wireplumber`, `dconf-cli` and `dbus-run-session`; see [GNOME](#gnome).
+</details>
 
 ### Build from source
 
@@ -95,9 +123,11 @@ cargo build --release   # binary: target/release/waytty
 
 Building also needs `libpipewire-0.3-dev` and `libspa-0.2-dev` (0.3.65 or
 newer) and `clang` (for the PipeWire bindings used by `--desktop gnome`). A
-source build links libpipewire directly; the release binaries are built by
+source build links libpipewire and libxkbcommon directly; the release
+binaries are built by
 [`.github/scripts/build-release.sh`](.github/scripts/build-release.sh), which
-replaces it with a lazy-loading stub and links Pixman statically.
+replaces libpipewire with a lazy-loading stub and links libxkbcommon and
+Pixman statically.
 
 ## Usage
 
@@ -105,10 +135,11 @@ On your machine, in kitty:
 
 ```sh
 kitten ssh myserver      # plain `ssh` works too
-waytty --desktop labwc   # or: waytty -- labwc
+waytty                   # or: waytty --desktop sway, waytty -- labwc
 ```
 
-waytty spawns the command with `WAYLAND_DISPLAY` pointing at itself and exits
+With no arguments waytty runs the installer's desktop (see
+[Install](#install)). waytty spawns the command with `WAYLAND_DISPLAY` pointing at itself and exits
 when the command exits. The command can be any Wayland client: `waytty -- foot`
 gives you one fullscreen foot window and no desktop.
 
@@ -128,6 +159,7 @@ stdout and stderr go to the log file, never to your terminal.
 | `sway` | `sway` | Tiling wlroots compositor; uses your sway config. |
 | `kde` | `dbus-run-session -- startplasma-wayland` | KDE Plasma 6 (tested with 6.7). KWin picks its QPainter renderer by itself. |
 | `gnome` | `dbus-run-session` with `pipewire`, `wireplumber` and `gnome-shell --headless` | GNOME Shell, viewed through its remote-desktop API rather than nested. Isolated unless `--no-isolate`. See [GNOME](#gnome). |
+| `weston` | `weston --use-pixman` | Weston's desktop shell; its panel has a terminal launcher. The installer's fallback where labwc isn't packaged. |
 
 For `kde`, Plasma normally hands the session to the systemd user manager,
 which over SSH is usually missing or shared with the machine's own session.
@@ -260,7 +292,7 @@ are handled by kitty first and never reach waytty.
 | `--max-fps N` | `30` | Upper bound on frames sent to the terminal |
 | `--zlib-level N` | `1` | zlib level for pixel data (0–9) |
 | `--xkb-layout`, `--xkb-variant`, `--xkb-options` | `us` | Keymap presented to clients, or GNOME's input source (see Caveats) |
-| `--desktop labwc\|sway\|kde\|gnome` | – | Run a desktop preset instead of a command (see Desktops) |
+| `--desktop labwc\|sway\|kde\|gnome\|weston` | see [Install](#install) | Run a desktop preset instead of a command (see Desktops) |
 | `--isolate` | off (on for GNOME) | Private XDG config/data/state/cache dirs for the session |
 | `--no-isolate` | off | Run `--desktop gnome` with your real XDG dirs (see [GNOME](#gnome)) |
 | `--log FILE` | `$XDG_RUNTIME_DIR/waytty-<pid>.log` | Log for waytty, its stderr and the child's output; created with mode 0600 and never through a symlink |
