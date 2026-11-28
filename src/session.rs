@@ -5,6 +5,7 @@
 use std::ffi::{OsStr, OsString};
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -302,6 +303,9 @@ pub fn launch(desktop: Option<Desktop>, command: &[OsString], isolate: bool) -> 
         for var in ["MESA_SHADER_CACHE_DISABLE", "MESA_GLSL_CACHE_DISABLE"] {
             env.push((var.into(), "true".into()));
         }
+        // No gvfsd-fuse: a FUSE mount in the private runtime dir that
+        // outlives its daemon would be left behind, disconnected.
+        env.push(("GVFS_DISABLE_FUSE".into(), "1".into()));
         notes.push(format!("isolated: private XDG dirs in {}", root.display()));
     }
     // The XDG_CONFIG_HOME the child will see.
@@ -613,27 +617,56 @@ pub fn link_socket(rt: &Path, socket_name: &OsStr) -> anyhow::Result<()> {
         .with_context(|| format!("creating {}", link.display()))
 }
 
-/// Unmount the FUSE filesystems under `dir` that portal and gvfs daemons
-/// may have left there.
+/// Lazily unmount the FUSE filesystems under `dir` that portal and gvfs
+/// daemons may have left there (their daemons may still be running, or be
+/// gone and the mounts disconnected).
 fn unmount_fuse_under(dir: &Path) {
     let Ok(mounts) = std::fs::read_to_string("/proc/self/mountinfo") else { return };
     for line in mounts.lines() {
-        let Some(mp) = line.split(' ').nth(4) else { continue };
-        let mp = mp.replace("\\040", " ");
-        if Path::new(&mp).starts_with(dir) {
-            for prog in ["fusermount3", "fusermount"] {
-                let ok = std::process::Command::new(prog)
-                    .args(["-u", "-z", &mp])
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status()
-                    .is_ok_and(|s| s.success());
-                if ok {
-                    break;
-                }
+        let Some((pre, post)) = line.split_once(" - ") else { continue };
+        let Some(mp) = pre.split(' ').nth(4) else { continue };
+        if !post.split(' ').next().is_some_and(|t| t == "fuse" || t.starts_with("fuse.")) {
+            continue;
+        }
+        let mp = PathBuf::from(OsString::from_vec(unescape_mountinfo(mp)));
+        if !mp.starts_with(dir) {
+            continue;
+        }
+        let tries: [(&str, &[&str]); 3] = [("fusermount3", &["-u", "-z"]), ("fusermount", &["-u", "-z"]), ("umount", &["-l"])];
+        for (prog, args) in tries {
+            let ok = std::process::Command::new(prog)
+                .args(args)
+                .arg(&mp)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            if ok {
+                break;
             }
         }
     }
+}
+
+/// A mountinfo path field with its octal escapes (`\040` for a space...)
+/// decoded.
+fn unescape_mountinfo(s: &str) -> Vec<u8> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\'
+            && let Some(o) = b.get(i + 1..i + 4).filter(|o| o.iter().all(|c| (b'0'..=b'7').contains(c)))
+        {
+            out.push(o.iter().fold(0u8, |v, c| v.wrapping_mul(8).wrapping_add(c - b'0')));
+            i += 4;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    out
 }
 
 /// The child starts as `/bin/sh` running this: it waits for a line on stdin
@@ -1633,5 +1666,17 @@ mod runtime_dir_tests {
         assert!(!child.exists());
         assert!(parent.join("other").exists(), "not removed recursively");
         std::fs::remove_dir_all(tmp).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod mountinfo_tests {
+    use super::unescape_mountinfo;
+
+    #[test]
+    fn decodes_octal_escapes() {
+        assert_eq!(unescape_mountinfo("/run/user/1000/a\\040b\\134c"), b"/run/user/1000/a b\\c");
+        assert_eq!(unescape_mountinfo("/x\\01"), b"/x\\01");
+        assert_eq!(unescape_mountinfo("/plain"), b"/plain");
     }
 }

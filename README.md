@@ -466,7 +466,9 @@ fallback can miss a daemon: one that left both the process group and
 waytty's process tree while `/proc` can't be read.
 
 A panic runs the same teardown before waytty exits, then removes the private
-runtime dirs waytty made. A runtime dir is only removed while it is still
+runtime dirs waytty made, lazily unmounting any FUSE filesystem left in
+them first. Isolated sessions run with `GVFS_DISABLE_FUSE=1`, so gvfs
+mounts nothing there. A runtime dir is only removed while it is still
 the one waytty created. The private `XDG_RUNTIME_DIR` waytty makes when none
 is set, if it holds the session's own runtime dir, loses only what waytty put
 there and is then removed only if empty.
