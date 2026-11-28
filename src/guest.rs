@@ -239,6 +239,7 @@ pub fn run<G: Guest>(mut event_loop: EventLoop<'static, G>, g: &mut G, signals: 
 
     // Child.
     let name = child.get_program().to_string_lossy().into_owned();
+    session::init_debug();
     let proc = child.spawn().with_context(|| format!("failed to start {name}"))?;
     let pgid = proc.id() as i32;
     g.core().child_pid = Some(pgid);

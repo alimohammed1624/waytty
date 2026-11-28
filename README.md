@@ -418,8 +418,9 @@ the child runs in its own process group, and waytty is a child subreaper, so
 daemons that detach (D-Bus-activated services, portals, `kded`, ...) are still
 found, as is anything carrying the `WAYTTY_SESSION` variable waytty sets for
 the child. They get SIGTERM, then SIGKILL after 3 seconds. A Plasma session
-leaves about 40 such processes; none survive. A panic runs the same teardown
-before waytty exits.
+leaves about 40 such processes; none survive. The child's process group is
+signalled even if `/proc` can't be read (out of file descriptors, say). A
+panic runs the same teardown before waytty exits.
 
 ### Keybindings
 

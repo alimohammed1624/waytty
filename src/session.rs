@@ -584,35 +584,51 @@ fn proc_path<'a>(buf: &'a mut [u8; 64], pid: i32, file: &[u8]) -> &'a std::ffi::
     std::ffi::CStr::from_bytes_with_nul(&buf[..=len]).unwrap_or(c"/proc/0/stat")
 }
 
-/// Read up to `buf.len()` bytes of `/proc/<pid>/stat`: (state, ppid, pgrp).
-fn read_stat(pid: i32) -> Option<(u8, i32, i32)> {
+/// Why a /proc read failed: the process is gone (or not ours to read), or
+/// the read itself failed (no file descriptors left, say), so the scan
+/// can't be trusted.
+enum ReadError {
+    Gone,
+    Failed,
+}
+
+/// Open `/proc/<pid>/<file>` read-only.
+fn open_proc(pid: i32, file: &[u8]) -> Result<i32, ReadError> {
     let mut path = [0u8; 64];
-    let path = proc_path(&mut path, pid, b"stat");
+    let path = proc_path(&mut path, pid, file);
     let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
-    if fd < 0 {
-        return None;
+    if fd >= 0 {
+        return Ok(fd);
     }
+    match std::io::Error::last_os_error().raw_os_error() {
+        Some(libc::ENOENT | libc::ESRCH | libc::EACCES | libc::EPERM) => Err(ReadError::Gone),
+        _ => Err(ReadError::Failed),
+    }
+}
+
+/// Read up to `buf.len()` bytes of `/proc/<pid>/stat`: (state, ppid, pgrp).
+fn read_stat(pid: i32) -> Result<(u8, i32, i32), ReadError> {
+    let fd = open_proc(pid, b"stat")?;
     // pid (comm) state ppid pgrp ...: comm is at most 16 bytes, but may
     // contain spaces and parens.
     let mut buf = [0u8; 256];
     let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
     unsafe { libc::close(fd) };
-    let buf = &buf[..usize::try_from(n).ok()?];
-    let rest = &buf[buf.iter().rposition(|&b| b == b')')? + 1..];
-    let mut fields = rest.split(|&b| b == b' ').filter(|f| !f.is_empty());
-    let state = *fields.next()?.first()?;
-    let num = |f: Option<&[u8]>| -> Option<i32> { std::str::from_utf8(f?).ok()?.parse().ok() };
-    Some((state, num(fields.next())?, num(fields.next())?))
+    // A process that exits while we read it gives an empty read or ESRCH.
+    let buf = &buf[..usize::try_from(n).map_err(|_| ReadError::Gone)?];
+    let parse = || {
+        let rest = &buf[buf.iter().rposition(|&b| b == b')')? + 1..];
+        let mut fields = rest.split(|&b| b == b' ').filter(|f| !f.is_empty());
+        let state = *fields.next()?.first()?;
+        let num = |f: Option<&[u8]>| -> Option<i32> { std::str::from_utf8(f?).ok()?.parse().ok() };
+        Some((state, num(fields.next())?, num(fields.next())?))
+    };
+    parse().ok_or(ReadError::Gone)
 }
 
 /// Whether `/proc/<pid>/environ` contains `needle` (`\0VAR=value\0`).
-fn environ_contains(pid: i32, needle: &[u8]) -> bool {
-    let mut path = [0u8; 64];
-    let path = proc_path(&mut path, pid, b"environ");
-    let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
-    if fd < 0 {
-        return false;
-    }
+fn environ_contains(pid: i32, needle: &[u8]) -> Result<bool, ReadError> {
+    let fd = open_proc(pid, b"environ")?;
     // The first entry has no NUL in front: start with one.
     let mut buf = [0u8; 4096];
     let mut have = 1;
@@ -633,14 +649,53 @@ fn environ_contains(pid: i32, needle: &[u8]) -> bool {
         have = keep;
     }
     unsafe { libc::close(fd) };
-    found
+    Ok(found)
+}
+
+/// A /proc directory entry's name as a pid.
+fn parse_pid(name: &[u8]) -> Option<i32> {
+    if name.is_empty() || name.len() > 10 {
+        return None;
+    }
+    let mut v: i64 = 0;
+    for &b in name {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        v = v * 10 + (b - b'0') as i64;
+    }
+    i32::try_from(v).ok().filter(|&p| p > 0)
+}
+
+/// Debug builds: `WAYTTY_DEBUG_SCAN_FAIL=1` makes every /proc scan fail, to
+/// test that teardown still stops the process group.
+#[cfg(debug_assertions)]
+static DEBUG_SCAN_FAIL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Read the debug settings for teardown (debug builds only). Call before
+/// the child starts: the panic hook can't read the environment.
+pub fn init_debug() {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("WAYTTY_DEBUG_SCAN_FAIL").is_some_and(|v| v == "1") {
+        DEBUG_SCAN_FAIL.store(true, std::sync::atomic::Ordering::Relaxed);
+        tracing::warn!("WAYTTY_DEBUG_SCAN_FAIL=1: every /proc scan fails");
+    }
 }
 
 /// Mark the session's live processes in `procs`; returns how many entries
-/// were filled in. Members are the child's process group, processes
-/// carrying this run's session tag, and every descendant of those and of
-/// waytty (orphans reparent to waytty, the subreaper). Allocation-free.
-fn scan_session(pgid: i32, tag: Option<&str>, procs: &mut [Proc]) -> usize {
+/// were filled in, or `None` if /proc couldn't be read (then nothing is
+/// known about the session, not even that it is empty). Members are the
+/// child's process group, processes carrying this run's session tag, and
+/// every descendant of those and of waytty (orphans reparent to waytty, the
+/// subreaper).
+///
+/// Allocation-free: /proc is read with `getdents64` into a stack buffer,
+/// and each process's `stat` and `environ` into stack buffers.
+fn scan_session(pgid: i32, tag: Option<&str>, procs: &mut [Proc]) -> Option<usize> {
+    #[cfg(debug_assertions)]
+    if DEBUG_SCAN_FAIL.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
     let me = std::process::id() as i32;
     let mut needle = [0u8; 128];
     let needle_len = match tag {
@@ -656,30 +711,72 @@ fn scan_session(pgid: i32, tag: Option<&str>, procs: &mut [Proc]) -> usize {
     };
     let needle = &needle[..needle_len];
 
-    let dir = unsafe { libc::opendir(c"/proc".as_ptr()) };
-    if dir.is_null() {
-        return 0;
+    let dir = unsafe { libc::open(c"/proc".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
+    if dir < 0 {
+        return None;
     }
+    // struct linux_dirent64: u64 ino, i64 off, u16 reclen, u8 type, name.
+    const NAME: usize = 19;
+    let mut buf = [0u8; 8192];
     let mut n = 0;
-    while n < procs.len() {
-        let ent = unsafe { libc::readdir(dir) };
-        if ent.is_null() {
+    let mut ok = true;
+    'read: while n < procs.len() {
+        let got = unsafe { libc::syscall(libc::SYS_getdents64, dir, buf.as_mut_ptr(), buf.len()) };
+        if got <= 0 {
+            ok = got == 0;
             break;
         }
-        let name = unsafe { std::ffi::CStr::from_ptr((*ent).d_name.as_ptr()) };
-        let Some(pid) = std::str::from_utf8(name.to_bytes()).ok().and_then(|s| s.parse::<i32>().ok()) else { continue };
-        if pid == me {
-            continue;
+        let got = (got as usize).min(buf.len());
+        let mut off = 0;
+        while off + NAME < got {
+            let reclen = u16::from_ne_bytes([buf[off + 16], buf[off + 17]]) as usize;
+            if reclen <= NAME || off + reclen > got {
+                ok = false;
+                break 'read;
+            }
+            let name = &buf[off + NAME..off + reclen];
+            let name = &name[..name.iter().position(|&b| b == 0).unwrap_or(name.len())];
+            off += reclen;
+            let Some(pid) = parse_pid(name) else { continue };
+            if pid == me {
+                continue;
+            }
+            let (state, ppid, pgrp) = match read_stat(pid) {
+                Ok(s) => s,
+                Err(ReadError::Gone) => continue,
+                Err(ReadError::Failed) => {
+                    ok = false;
+                    break 'read;
+                }
+            };
+            if state == b'Z' {
+                continue;
+            }
+            let member = if pgrp == pgid || ppid == me {
+                true
+            } else if needle.is_empty() {
+                false
+            } else {
+                match environ_contains(pid, needle) {
+                    Ok(found) => found,
+                    Err(ReadError::Gone) => false,
+                    Err(ReadError::Failed) => {
+                        ok = false;
+                        break 'read;
+                    }
+                }
+            };
+            procs[n] = Proc { pid, ppid, member };
+            n += 1;
+            if n == procs.len() {
+                break 'read;
+            }
         }
-        let Some((state, ppid, pgrp)) = read_stat(pid) else { continue };
-        if state == b'Z' {
-            continue;
-        }
-        let member = pgrp == pgid || ppid == me || (!needle.is_empty() && environ_contains(pid, needle));
-        procs[n] = Proc { pid, ppid, member };
-        n += 1;
     }
-    unsafe { libc::closedir(dir) };
+    unsafe { libc::close(dir) };
+    if !ok {
+        return None;
+    }
 
     // Descendants of members (a bounded number of passes: trees are shallow).
     let procs = &mut procs[..n];
@@ -699,7 +796,7 @@ fn scan_session(pgid: i32, tag: Option<&str>, procs: &mut [Proc]) -> usize {
             break;
         }
     }
-    n
+    Some(n)
 }
 
 fn reap_all() {
@@ -717,6 +814,11 @@ pub const TEARDOWN_GRACE: Duration = Duration::from_secs(3);
 /// Stop the child's whole session (see `scan_session` for what belongs to
 /// it): SIGTERM, then SIGKILL whatever is left after `grace`, then wait up
 /// to two more seconds. Returns how many processes needed SIGKILL.
+///
+/// The child's process group is always signalled, whatever the scan finds:
+/// a scan that fails (no file descriptors left, say) means the session is
+/// unknown, not empty. The child itself is always in that group: it is a
+/// session leader (`setsid`), which can't change its process group.
 ///
 /// Also runs from the panic hook: no allocation, no logging, bounded time.
 /// If another teardown holds the scan buffer (a panic during teardown), only
@@ -737,26 +839,28 @@ pub fn terminate_session(pgid: i32, grace: Duration) -> usize {
     };
     let procs = &mut guard[..];
     let tag = SESSION_TAG.get().map(String::as_str);
-    // Signal the members; returns how many there were.
+    // Signal the members found and the process group (`sig` 0 only checks);
+    // returns how many processes are left: the members found, or if the
+    // scan failed, 1 while the process group still exists.
     let mut signal_all = |sig: i32| -> usize {
         reap_all();
-        let n = scan_session(pgid, tag, procs);
-        let mut count = 0;
-        for p in procs[..n].iter().filter(|p| p.member) {
+        let scanned = scan_session(pgid, tag, procs);
+        let mut left = 0;
+        for p in procs[..scanned.unwrap_or(0)].iter().filter(|p| p.member) {
             if sig != 0 {
                 unsafe { libc::kill(p.pid, sig) };
             }
-            count += 1;
+            left += 1;
         }
-        if sig != 0 {
-            unsafe { libc::kill(-pgid, sig) };
+        let group_exists = unsafe { libc::kill(-pgid, sig) } == 0;
+        if scanned.is_none() && group_exists {
+            left = 1;
         }
-        count
+        left
     };
-    if signal_all(0) == 0 {
+    if signal_all(libc::SIGTERM) == 0 {
         return 0;
     }
-    signal_all(libc::SIGTERM);
     let deadline = Instant::now() + grace;
     while Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
@@ -820,5 +924,48 @@ mod kde_wrapper_tests {
         let s = kde_kwin_wrapper(std::path::Path::new("/opt/it's/kwin_wayland_wrapper"));
         assert!(s.starts_with("#!/bin/sh\n"));
         assert!(s.contains("exec '/opt/it'\\''s/kwin_wayland_wrapper' \"$@\" --no-lockscreen\n"));
+    }
+}
+
+#[cfg(test)]
+mod scan_tests {
+    use super::*;
+
+    #[test]
+    fn parses_pids() {
+        assert_eq!(parse_pid(b"1234"), Some(1234));
+        assert_eq!(parse_pid(b"self"), None);
+        assert_eq!(parse_pid(b""), None);
+        assert_eq!(parse_pid(b"0"), None);
+        assert_eq!(parse_pid(b"99999999999"), None);
+    }
+
+    #[test]
+    fn finds_the_group_and_its_descendants() {
+        use std::os::unix::process::CommandExt;
+        // sh in its own session (pgid = its pid); its child leaves the group.
+        let mut child = std::process::Command::new("sh");
+        child.args(["-c", "setsid sleep 30 & echo $!; wait"]).stdout(std::process::Stdio::piped());
+        unsafe {
+            child.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+        let mut child = child.spawn().unwrap();
+        let mut line = String::new();
+        std::io::BufRead::read_line(&mut std::io::BufReader::new(child.stdout.as_mut().unwrap()), &mut line).unwrap();
+        let grandchild: i32 = line.trim().parse().unwrap();
+        let pgid = child.id() as i32;
+        let mut procs = vec![Proc { pid: 0, ppid: 0, member: false }; MAX_PROCS];
+        let n = scan_session(pgid, None, &mut procs).expect("scan");
+        let member = |pid: i32| procs[..n].iter().any(|p| p.pid == pid && p.member);
+        let (sh_found, sleep_found) = (member(pgid), member(grandchild));
+        unsafe { libc::kill(grandchild, libc::SIGKILL) };
+        unsafe { libc::kill(-pgid, libc::SIGKILL) };
+        let _ = child.wait();
+        assert!(sh_found, "the process group leader");
+        assert!(sleep_found, "a descendant in another session");
+        assert!(!member(std::process::id() as i32), "not waytty itself");
     }
 }
