@@ -5,8 +5,8 @@ A Wayland compositor whose output is your terminal.
 waytty draws every frame into the terminal you're sitting in, using the
 [kitty graphics protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/).
 Keyboard and mouse input come from the same terminal. SSH from kitty into a
-headless Linux box, run `waytty --desktop labwc` (or `sway`, or `kde`), and
-you get a whole desktop inside the terminal window. It's a remote desktop without VNC: one SSH
+headless Linux box, run `waytty --desktop labwc` (or `sway`, `kde` or
+`gnome`), and you get a whole desktop inside the terminal window. It's a remote desktop without VNC: one SSH
 connection, no extra ports, no client app.
 
 ![labwc with two foot windows running inside waytty inside kitty](docs/screenshots/05-click-to-focus.png)
@@ -15,10 +15,16 @@ Videos of the full flow (starting waytty, typing, the root menu, a second
 window, click to focus, resize, quit):
 [`docs/videos/waytty-demo.mp4`](docs/videos/waytty-demo.mp4) and, with
 `--desktop labwc`, [`docs/videos/waytty-labwc-demo.mp4`](docs/videos/waytty-labwc-demo.mp4).
+GNOME (overview, search, foot, a click, a resize, quit):
+[`docs/videos/waytty-gnome-demo.mp4`](docs/videos/waytty-gnome-demo.mp4).
 
 | sway (`--desktop sway`) | KDE Plasma 6.7 (`--desktop kde`) |
 | --- | --- |
 | ![sway with two foot windows inside waytty](docs/screenshots/desktop-sway.png) | ![KDE Plasma with foot inside waytty](docs/screenshots/desktop-kde.png) |
+
+| GNOME 51 (`--desktop gnome`) |
+| --- |
+| ![GNOME Shell's overview with foot inside waytty](docs/screenshots/desktop-gnome.png) |
 
 | Screenshot | What it shows |
 | --- | --- |
@@ -32,6 +38,7 @@ window, click to focus, resize, quit):
 | [ssh-02-desktop](docs/screenshots/ssh-02-desktop.png), [ssh-03-typing](docs/screenshots/ssh-03-typing.png), [ssh-04-root-menu](docs/screenshots/ssh-04-root-menu.png), [ssh-07-resized](docs/screenshots/ssh-07-resized.png) | the same flow from a second verification run at 1600×1000 |
 | [desktop-sway](docs/screenshots/desktop-sway.png) | `waytty --desktop sway --isolate`: two foot windows, sway's bar |
 | [desktop-kde](docs/screenshots/desktop-kde.png) | `waytty --desktop kde --isolate`: Plasma 6.7 with its panel and foot |
+| [desktop-gnome](docs/screenshots/desktop-gnome.png) | `waytty --desktop gnome --isolate`: GNOME Shell 51's overview after Super, with foot showing a command's output |
 
 ## Install
 
@@ -47,9 +54,13 @@ cargo install --path .
 cargo build --release   # binary: target/release/waytty
 ```
 
+Building also needs `libpipewire-0.3-dev`, `libspa-0.2-dev` and `clang`
+(for the PipeWire bindings used by `--desktop gnome`).
+
 To run a desktop you also need a nested compositor, such as `labwc`, `sway`
 (any wlroots compositor should work) or KDE Plasma 6, plus some apps, such as
-`foot`.
+`foot`. GNOME needs `gnome-shell` (tested with 51), `pipewire`,
+`wireplumber`, `dconf-cli` and `dbus-run-session`; see [GNOME](#gnome).
 
 ## Usage
 
@@ -79,7 +90,7 @@ stdout and stderr go to the log file, never to your terminal.
 | `labwc` | `labwc` | Stacking wlroots compositor. Right-click the desktop for its menu. |
 | `sway` | `sway` | Tiling wlroots compositor; uses your sway config. |
 | `kde` | `dbus-run-session -- startplasma-wayland` | KDE Plasma 6 (tested with 6.7). KWin picks its QPainter renderer by itself. |
-| `gnome` | – | Not supported yet; waytty says so and exits. |
+| `gnome` | `dbus-run-session` with `pipewire`, `wireplumber` and `gnome-shell --headless` | GNOME Shell, viewed through its remote-desktop API rather than nested. Always isolated. See [GNOME](#gnome). |
 
 For `kde`, Plasma normally hands the session to the systemd user manager,
 which over SSH is usually missing or shared with the machine's own session.
@@ -97,12 +108,78 @@ updates, so expect 0.5–1 MB per frame on a 1264×680 output.
 local login. On a remote box that is normally what you want; just know that
 "Shut Down" in the nested Plasma powers off the server.
 
+### GNOME
+
+GNOME Shell can't be nested in waytty: it has no nested mode, and its
+`--devkit` viewer needs dmabuf, which waytty's wl_shm-only compositor doesn't
+offer. So `--desktop gnome` doesn't host GNOME; it runs it headless and acts
+as a viewer, much like gnome-remote-desktop does:
+
+1. The child is a private `dbus-run-session` that starts PipeWire,
+   WirePlumber and `gnome-shell --headless --wayland --no-x11`, with its own
+   `XDG_RUNTIME_DIR` (`$XDG_RUNTIME_DIR/waytty-gnome-<pid>/`). No
+   gnome-session is involved. The private bus address comes back to waytty
+   on a pipe; waytty never touches your own session bus.
+2. waytty creates an `org.gnome.Mutter.RemoteDesktop` session with a linked
+   ScreenCast `RecordVirtual` stream: a virtual monitor the size of the
+   terminal. Frames arrive over PipeWire as shared-memory BGRx buffers (no
+   GPU needed on waytty's side) and go through the same kitty encoder, frame
+   acks and backpressure as everything else. PipeWire's damage metadata says
+   which regions changed; waytty diffs 32 px tiles inside them to send only
+   what really changed.
+3. Keys go to `NotifyKeyboardKeycode` as evdev keycodes, so GNOME's own
+   keymap and modifier handling apply. The keymap is set from `--xkb-layout`,
+   `--xkb-variant` and `--xkb-options` (default `us`). The mouse goes to the
+   absolute pointer, button and discrete scroll calls.
+4. When the terminal is resized, waytty renegotiates the stream size and
+   Mutter resizes the virtual monitor to match (after 250 ms without further
+   resizes).
+
+GNOME takes a few seconds to start; waytty shows "starting GNOME..." until
+the first frame. The GNOME cursor is not drawn into the frames: your
+terminal's own mouse pointer is the cursor, so it moves without a round trip.
+
+**Protecting your real session.** GNOME always runs with `--isolate`'s
+private XDG directories, because a second GNOME Shell on your real config
+would share dconf, GNOME Online Accounts, Evolution and Tracker data with
+your desktop. On top of that:
+
+* A private dconf profile (`~/.local/state/waytty/gnome-dconf/`) puts a
+  compiled waytty database below the isolated user database. It disables
+  and locks the lock screen, screen blanking, idle, the suspend/power-button
+  actions, log out and user switching. Super+L doesn't lock.
+* logind: with `XDG_SESSION_ID` unset, GNOME Shell asks logind for "its"
+  session, and a process outside any session (an SSH command, or anything
+  under the systemd user manager) gets the user's *graphical* session. The
+  nested shell would then set that session's `LockedHint`, take its sleep
+  inhibitor and follow its Lock/Unlock signals. waytty sets
+  `XDG_SESSION_ID` to an id logind rejects, so the nested shell has no
+  logind session at all (it logs one "Could not get proxy for session"
+  error and carries on).
+* Power off, restart and suspend in the nested shell go through
+  gnome-session, which isn't running, so they are unavailable. WirePlumber
+  runs with its ALSA, Bluetooth and camera monitors disabled, so the nested
+  session has no sound and never touches the machine's devices.
+* GDM: GNOME Shell always calls GDM's `RegisterSession` and
+  `RegisterDisplay` on the system bus (there is no option to skip them). In
+  testing both returned without error, GDM's journal had no entries for
+  them and the real session's logind state was unchanged. Avoiding them
+  would mean cutting the nested shell off the system bus, which also breaks
+  NetworkManager, UPower and logind queries, so waytty leaves them alone.
+
+On exit waytty stops the remote-desktop session, stops the whole process
+group (gnome-shell, PipeWire, WirePlumber, dbus-daemon and the ~25 services
+it activated: portals, gvfs, Evolution, GOA, the keyring...), unmounts the
+`doc` and `gvfs` FUSE mounts that portals and gvfs leave in the runtime dir,
+and removes the dir.
+
 ### Isolation
 
 `--isolate` gives the nested session its own `XDG_CONFIG_HOME`,
 `XDG_DATA_HOME`, `XDG_STATE_HOME` and `XDG_CACHE_HOME` under
 `~/.local/state/waytty/isolate/<name>/` (`<name>` is the preset, or the
-command's name). It is opt-in. Use it to try a desktop without letting it
+command's name). It is opt-in, except for `--desktop gnome`, which always
+uses it. Use it to try a desktop without letting it
 rewrite your real configuration, Plasma in particular. The directories persist
 between runs, so settings made inside the isolated desktop are kept. Put a
 config there to customise it, e.g. `isolate/sway/config/sway/config`.
@@ -132,9 +209,9 @@ are handled by kitty first and never reach waytty.
 | `--graphics auto\|kitty` | `auto` | `auto` probes the terminal and refuses to start without kitty graphics. `kitty` skips the check. |
 | `--max-fps N` | `30` | Upper bound on frames sent to the terminal |
 | `--zlib-level N` | `1` | zlib level for pixel data (0–9) |
-| `--xkb-layout`, `--xkb-variant`, `--xkb-options` | `us` | Keymap presented to clients (see Caveats) |
+| `--xkb-layout`, `--xkb-variant`, `--xkb-options` | `us` | Keymap presented to clients, or GNOME's input source (see Caveats) |
 | `--desktop labwc\|sway\|kde\|gnome` | – | Run a desktop preset instead of a command (see Desktops) |
-| `--isolate` | off | Private XDG config/data/state/cache dirs for the session |
+| `--isolate` | off | Private XDG config/data/state/cache dirs for the session (always on for GNOME) |
 | `--log FILE` | `$XDG_RUNTIME_DIR/waytty-<pid>.log` | Log for waytty, its stderr and the child's output; created with mode 0600 and never through a symlink |
 | `--probe-timeout MS` | `3000` | How long to wait for the terminal's answers at startup |
 | `--no-wlr-env` | off | Don't set the `WLR_*` defaults for the child |
@@ -232,12 +309,21 @@ the default log in `~/.local/state/waytty/` instead.
   library output (e.g. `WAYLAND_DEBUG`) can't land inside graphics escapes.
   The child's stdout and stderr also go to the log; stdin is `/dev/null`.
 
+For `--desktop gnome` the right-hand side is different: waytty is a
+remote-desktop client of a headless GNOME Shell (see [GNOME](#gnome)). Both
+are a `Guest` (a frame source and input sink) behind the same terminal
+backend, input translation and event loop.
+
 Source layout: `src/kitty.rs` (encoder), `src/parser.rs` (terminal input
 parser), `src/keymap.rs`, `src/tty.rs` (raw mode, probing, restore),
-`src/writer.rs` (bounded non-blocking writer), `src/backend.rs` (render,
-encode, pacing), `src/input.rs`, `src/handlers.rs` (protocols and window
-policy), `src/session.rs` (desktop presets, isolation, runtime dir, log,
-stopping the session), `src/state.rs` and `src/main.rs`.
+`src/writer.rs` (bounded non-blocking writer), `src/backend.rs` (encoding
+and pacing frames), `src/guest.rs` (the `Guest` trait and the event loop),
+`src/input.rs` (terminal input to evdev keys and mouse reports),
+`src/compositor.rs` (the Smithay guest: rendering and seat input),
+`src/handlers.rs` (protocols and window policy), `src/gnome.rs` (the GNOME
+guest: session setup, D-Bus, PipeWire), `src/session.rs` (desktop presets,
+isolation, runtime dir, log, stopping the session), `src/state.rs` and
+`src/main.rs`.
 
 ## Measured throughput
 
@@ -252,6 +338,7 @@ loopback, using the per-frame byte counts from `WAYTTY_LOG=debug`:
 | Pointer motion over the desktop (labwc draws a software cursor) | ≈ 900 B per update |
 | Fast scrolling `ls -la` output in a 420×235 px foot window | ≈ 46 KB per update, ≈ 11 updates/s, ≈ 500 KB/s |
 | The whole 31 s demo session (startup, typing, menus, two resizes) | 591 KB in 116 updates; median 877 B, p90 8.2 KB |
+| GNOME demo session, 1264×680 (overview, search, foot, typing, maximize, resize) | 411 KB in 40 updates, 10 KB on average; animations are off |
 
 ## Caveats
 
@@ -283,6 +370,12 @@ loopback, using the per-frame byte counts from `WAYTTY_LOG=debug`:
 * **Single output, single seat.** There is no layer-shell, no Xwayland in
   waytty itself (run labwc, which has Xwayland), no clipboard sync with your
   local machine, no touch and no tablets.
+* **GNOME.** Startup takes a few seconds and starts GNOME's usual services
+  (Evolution, GOA, gvfs, portals). There is no sound. The cursor shape
+  inside GNOME isn't shown (your terminal's pointer stays an arrow). In
+  testing, the first click into a freshly launched window was sometimes
+  ignored while the second worked; clicks on the shell itself always
+  worked.
 * **Fonts look large in nested labwc.** wlroots reports a physical size of 0
   mm for nested outputs, and some apps pick a larger default font then.
 
@@ -315,9 +408,21 @@ from before the run. Error exits (`waytty -- nonexistent-cmd`,
 (SIGSTOP on kitty) during heavy output, a missing `XDG_RUNTIME_DIR` and
 `WAYLAND_DEBUG=1` all left the terminal clean as well.
 
-Unit tests cover the encoder and chunker, the terminal input parser
-(including the legacy-mode ESC handling), the keymap and the quit
-combination: `cargo test`.
+`--desktop gnome --isolate` (GNOME Shell 51.0, PipeWire 1.6.8, WirePlumber
+0.5.17) was checked on the same stack, at 1280×720: Super opens the overview,
+typing `foot` and Enter launches foot, a command with quotes, `$((...))`,
+pipes and capitals typed into it runs, a click maximizes foot, `kitten @
+resize-os-window` resizes the virtual monitor (1264×680 to 960×544 and
+1000×595) and typing continues, and Super+L doesn't lock. Ctrl+Alt+Shift+Q,
+SIGTERM to waytty and SIGKILL to gnome-shell each ended the session with no
+process left (checked by `XDG_RUNTIME_DIR` in every process's environment),
+the runtime dir and its FUSE mounts gone, and `stty` back to `icanon echo`.
+The real session's logind `LockedHint` stayed `no` throughout. A labwc run
+on the same build confirmed the Smithay path still works.
+
+Unit tests cover the encoder and chunker, the GNOME tile diff and dconf
+keyfile, the terminal input parser (including the legacy-mode ESC handling),
+the keymap and the quit combination: `cargo test`.
 
 ## License
 
