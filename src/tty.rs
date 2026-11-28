@@ -4,7 +4,8 @@
 use std::ffi::CStr;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::kitty;
@@ -45,7 +46,9 @@ fn teardown_sequence(kitty_kbd: bool, image_id: u32) -> Vec<u8> {
 }
 
 struct RestoreInfo {
-    fd: RawFd,
+    /// Our own duplicate of the terminal fd, so restoring works no matter
+    /// which other fds have been closed by then.
+    fd: OwnedFd,
     termios: libc::termios,
     modes_set: bool,
     kitty_kbd: bool,
@@ -54,7 +57,37 @@ struct RestoreInfo {
 
 static RESTORE: Mutex<Option<RestoreInfo>> = Mutex::new(None);
 
-/// Restore the terminal. Safe to call multiple times and from the panic hook.
+/// The writer stopped partway through an escape sequence.
+static MID_ESCAPE: AtomicBool = AtomicBool::new(false);
+/// A chunked kitty graphics transmission (`m=1`) is open: the terminal is
+/// waiting for more chunks.
+static CHUNKED_OPEN: AtomicBool = AtomicBool::new(false);
+
+/// Called by the writer: record whether the terminal is inside an escape
+/// sequence or a chunked graphics transmission, so a restore can close them.
+pub fn note_output_state(mid_escape: bool, chunked_open: Option<bool>) {
+    MID_ESCAPE.store(mid_escape, Ordering::Relaxed);
+    if let Some(open) = chunked_open {
+        CHUNKED_OPEN.store(open, Ordering::Relaxed);
+    }
+}
+
+/// Bytes that bring the terminal's parser back to the ground state: end a
+/// half-sent escape sequence (ESC cancels CSI; ST ends APC/OSC/DCS), then
+/// finish an open chunked image transfer with an empty final chunk.
+fn terminate_open_escapes() -> Vec<u8> {
+    let mut s = Vec::new();
+    if MID_ESCAPE.swap(false, Ordering::Relaxed) {
+        s.extend_from_slice(b"\x1b\\");
+    }
+    if CHUNKED_OPEN.swap(false, Ordering::Relaxed) {
+        s.extend_from_slice(b"\x1b_Gm=0;\x1b\\");
+    }
+    s
+}
+
+/// Restore the terminal. Safe to call multiple times, from the panic hook and
+/// after the `Tty` has been dropped.
 pub fn restore_terminal() {
     let guard = match RESTORE.try_lock() {
         Ok(g) => g,
@@ -63,14 +96,56 @@ pub fn restore_terminal() {
     };
     let mut guard = guard;
     if let Some(info) = guard.take() {
+        let fd = info.fd.as_raw_fd();
+        let mut out = terminate_open_escapes();
         if info.modes_set {
-            write_all_blocking(info.fd, &teardown_sequence(info.kitty_kbd, info.image_id));
+            out.extend_from_slice(&teardown_sequence(info.kitty_kbd, info.image_id));
         }
+        write_all_blocking(fd, &out);
         unsafe {
-            libc::tcsetattr(info.fd, libc::TCSAFLUSH, &info.termios);
+            libc::tcsetattr(fd, libc::TCSAFLUSH, &info.termios);
         }
     }
 }
+
+/// Restores the terminal when dropped: covers every early return and `?`.
+pub struct RestoreGuard;
+
+impl Drop for RestoreGuard {
+    fn drop(&mut self) {
+        restore_terminal();
+    }
+}
+
+/// waytty's original stderr (the terminal), kept for messages to the user
+/// after fd 2 has been pointed at the log.
+static SAVED_STDERR: OnceLock<OwnedFd> = OnceLock::new();
+
+/// Point fd 2 at `log` so stray stderr output (library warnings,
+/// WAYLAND_DEBUG, panics) can't land in the middle of graphics escapes.
+pub fn redirect_stderr(log: &impl AsRawFd) -> io::Result<()> {
+    let saved = unsafe { libc::fcntl(2, libc::F_DUPFD_CLOEXEC, 3) };
+    if saved < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let _ = SAVED_STDERR.set(unsafe { OwnedFd::from_raw_fd(saved) });
+    if unsafe { libc::dup2(log.as_raw_fd(), 2) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Print a message on the user's terminal (the original stderr).
+pub fn user_message(msg: &str) {
+    let line = format!("{msg}\n");
+    match SAVED_STDERR.get() {
+        Some(fd) => write_all_blocking(fd.as_raw_fd(), line.as_bytes()),
+        None => eprint!("{line}"),
+    }
+}
+
+/// Process group of the child, for the panic hook.
+pub static CHILD_PGID: AtomicI32 = AtomicI32::new(0);
 
 fn write_all_blocking(fd: RawFd, mut buf: &[u8]) {
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -131,29 +206,37 @@ impl Tty {
 
     /// Put the terminal in raw mode and register it for restoration.
     pub fn enter_raw(&self) -> io::Result<()> {
-        let fd = self.input.as_raw_fd();
+        let in_fd = self.input.as_raw_fd();
         let mut t: libc::termios = unsafe { std::mem::zeroed() };
-        if unsafe { libc::tcgetattr(fd, &mut t) } != 0 {
+        if unsafe { libc::tcgetattr(in_fd, &mut t) } != 0 {
             return Err(io::Error::last_os_error());
         }
         let orig = t;
         unsafe { libc::cfmakeraw(&mut t) };
-        if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &t) } != 0 {
+        let dup = unsafe { libc::fcntl(self.output.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
+        if dup < 0 {
             return Err(io::Error::last_os_error());
         }
-        *RESTORE.lock().unwrap() = Some(RestoreInfo {
-            fd: self.output.as_raw_fd(),
+        let fd = unsafe { OwnedFd::from_raw_fd(dup) };
+        *RESTORE.lock().unwrap_or_else(|p| p.into_inner()) = Some(RestoreInfo {
+            fd,
             termios: orig,
             modes_set: false,
             kitty_kbd: false,
             image_id: 0,
         });
+        // Registered first, so a failure here still restores (harmlessly).
+        if unsafe { libc::tcsetattr(in_fd, libc::TCSANOW, &t) } != 0 {
+            let err = io::Error::last_os_error();
+            restore_terminal();
+            return Err(err);
+        }
         Ok(())
     }
 
     /// Bytes enabling our terminal modes; records what must be undone.
     pub fn setup_modes(&self, kitty_kbd: bool, image_id: u32) -> Vec<u8> {
-        if let Some(info) = RESTORE.lock().unwrap().as_mut() {
+        if let Some(info) = RESTORE.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
             info.modes_set = true;
             info.kitty_kbd = kitty_kbd;
             info.image_id = image_id;
@@ -185,8 +268,15 @@ impl Tty {
             if left.is_zero() {
                 break;
             }
+            if let Some(sig) = take_termination_signal() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    format!("interrupted by signal {sig} during startup"),
+                ));
+            }
             let mut pfd = libc::pollfd { fd: self.input.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-            let r = unsafe { libc::poll(&mut pfd, 1, left.as_millis().max(1) as i32) };
+            let slice = left.as_millis().clamp(1, 50) as i32;
+            let r = unsafe { libc::poll(&mut pfd, 1, slice) };
             if r <= 0 {
                 continue;
             }
@@ -212,12 +302,32 @@ impl Tty {
     }
 }
 
-/// Install a panic hook that restores the terminal before printing the panic.
+/// Dequeue a pending (blocked) SIGINT/SIGTERM/SIGHUP/SIGQUIT, if any.
+fn take_termination_signal() -> Option<i32> {
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT] {
+            libc::sigaddset(&mut set, sig);
+        }
+        let zero = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        let sig = libc::sigtimedwait(&set, std::ptr::null_mut(), &zero);
+        (sig > 0).then_some(sig)
+    }
+}
+
+/// Install a panic hook that restores the terminal, stops the child's process
+/// group and reports the panic (in the log, and briefly on the terminal).
 pub fn install_panic_hook() {
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         restore_terminal();
+        let pgid = CHILD_PGID.load(Ordering::Relaxed);
+        if pgid > 0 {
+            unsafe { libc::kill(-pgid, libc::SIGTERM) };
+        }
         tracing::error!("panic: {info}");
         prev(info);
+        user_message(&format!("waytty: panicked: {info}"));
     }));
 }

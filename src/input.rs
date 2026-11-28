@@ -30,7 +30,9 @@ const MOD_KEYS: [(u8, u32, u32); 4] = [
 
 impl State {
     pub fn handle_term_event(&mut self, ev: TermEvent) {
-        if !matches!(ev, TermEvent::Mouse { action: MouseAction::Motion, .. } | TermEvent::StatusOk) {
+        // Never log key events: they are the user's keystrokes. (At trace
+        // level, send_key logs evdev keycodes only.)
+        if !matches!(ev, TermEvent::Key { .. } | TermEvent::Mouse { action: MouseAction::Motion, .. }) {
             tracing::debug!(?ev, "terminal event");
         }
         match ev {
@@ -46,7 +48,9 @@ impl State {
             TermEvent::Mouse { action, x, y, mods: _ } => self.handle_mouse(action, x, y),
             TermEvent::FocusOut => self.release_all_keys(),
             TermEvent::FocusIn => {}
-            TermEvent::StatusOk => self.term.ack(),
+            TermEvent::GraphicsReply { id, .. } if id & 0xffff_0000 == crate::backend::ACK_ID_BASE => {
+                self.term.ack(id)
+            }
             TermEvent::WindowPixels { width, height } => {
                 if width > 0 && height > 0 {
                     self.term.awaiting_cell_size = false;
@@ -60,8 +64,10 @@ impl State {
                     self.apply_resize(width * ws.cols as u32, height * ws.rows as u32);
                 }
             }
-            TermEvent::KeyboardFlags(_) | TermEvent::DeviceAttributes | TermEvent::GraphicsReply { .. } => {
-            }
+            TermEvent::StatusOk
+            | TermEvent::KeyboardFlags(_)
+            | TermEvent::DeviceAttributes
+            | TermEvent::GraphicsReply { .. } => {}
         }
     }
 
@@ -100,7 +106,7 @@ impl State {
 
     fn handle_key(&mut self, code: u32, base: Option<u32>, m: u8, kind: KeyKind, legacy: bool) {
         let Some(mapped) = keymap::map_key(code, base, self.prefer_base_layout) else {
-            tracing::debug!(code, ?base, "unmapped key");
+            tracing::debug!("unmapped key");
             return;
         };
         let k = mapped.evdev;

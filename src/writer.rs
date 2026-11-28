@@ -50,7 +50,17 @@ impl Writer {
 
     /// Write as much as the terminal accepts without blocking.
     pub fn flush(&mut self) -> io::Result<Flush> {
+        let r = self.flush_inner();
+        crate::tty::note_output_state(self.offset > 0, None);
+        r
+    }
+
+    fn flush_inner(&mut self) -> io::Result<Flush> {
         while let Some(front) = self.queue.front() {
+            if self.offset == 0
+                && let Some(open) = chunk_state(front) {
+                    crate::tty::note_output_state(false, Some(open));
+                }
             let buf = &front[self.offset..];
             let n = unsafe { libc::write(self.fd.as_raw_fd(), buf.as_ptr().cast(), buf.len()) };
             if n < 0 {
@@ -75,7 +85,9 @@ impl Writer {
 
     /// For shutdown: finish the partially written segment (so the terminal is
     /// not left inside an escape sequence) and discard everything else.
-    pub fn abandon_queue(&mut self) {
+    /// Returns whether whole segments were dropped.
+    pub fn abandon_queue(&mut self) -> bool {
+        let whole = self.queue.len() - usize::from(self.offset > 0);
         if self.offset > 0 {
             let front = self.queue.pop_front().unwrap();
             self.queue.clear();
@@ -85,6 +97,7 @@ impl Writer {
             self.queue.clear();
             self.queued = 0;
         }
+        whole > 0
     }
 
     /// Blocking flush with a deadline, used during shutdown.
@@ -104,5 +117,31 @@ impl Writer {
                 }
             }
         }
+    }
+}
+
+/// For a kitty graphics command, whether it leaves a chunked transmission
+/// open (`m=1`) or closes it (`m=0`). `None` for anything else.
+fn chunk_state(seg: &[u8]) -> Option<bool> {
+    let rest = seg.strip_prefix(b"\x1b_G")?;
+    let end = rest.iter().position(|&c| c == b';' || c == 0x1b).unwrap_or(rest.len());
+    rest[..end].split(|&c| c == b',').find_map(|kv| match kv {
+        b"m=1" => Some(true),
+        b"m=0" => Some(false),
+        _ => None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::chunk_state;
+
+    #[test]
+    fn chunk_states() {
+        assert_eq!(chunk_state(b"\x1b_Ga=T,i=1,m=1;AAAA\x1b\\"), Some(true));
+        assert_eq!(chunk_state(b"\x1b_Gm=1;AAAA\x1b\\"), Some(true));
+        assert_eq!(chunk_state(b"\x1b_Gm=0;AAAA\x1b\\"), Some(false));
+        assert_eq!(chunk_state(b"\x1b_Ga=f,i=1;AAAA\x1b\\"), None);
+        assert_eq!(chunk_state(b"\x1b[?2026h"), None);
     }
 }

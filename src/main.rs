@@ -6,6 +6,7 @@ mod input;
 mod keymap;
 mod kitty;
 mod parser;
+mod session;
 mod state;
 mod tty;
 mod writer;
@@ -15,6 +16,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
@@ -40,8 +42,8 @@ enum GraphicsMode {
 }
 
 /// A Wayland compositor that renders to the terminal using the kitty graphics
-/// protocol. Spawns COMMAND with WAYLAND_DISPLAY pointing at it and exits when
-/// COMMAND exits. Press Ctrl+Alt+Shift+Q to quit.
+/// protocol. Spawns COMMAND with WAYLAND_DISPLAY pointing at it and exits
+/// when it exits. Press Ctrl+Alt+Shift+Q to quit.
 #[derive(ClapParser, Debug)]
 #[command(
     name = "waytty",
@@ -52,6 +54,7 @@ enum GraphicsMode {
     after_help = "Press Ctrl+Alt+Shift+Q to quit. Example: waytty -- labwc"
 )]
 struct Cli {
+
     /// Graphics protocol selection.
     #[arg(long, value_enum, default_value_t = GraphicsMode::Auto)]
     graphics: GraphicsMode,
@@ -76,8 +79,8 @@ struct Cli {
     #[arg(long)]
     xkb_options: Option<String>,
 
-    /// Log file for waytty and the child's stdout/stderr
-    /// [default: $XDG_RUNTIME_DIR/waytty-<pid>.log].
+    /// Log file for waytty and the child's stdout/stderr, created with mode
+    /// 0600 [default: $XDG_RUNTIME_DIR/waytty-<pid>.log].
     #[arg(long)]
     log: Option<PathBuf>,
 
@@ -96,32 +99,37 @@ struct Cli {
 
 fn main() {
     let cli = Cli::parse();
-    match run(cli) {
+    let mut private_runtime = None;
+    let code = match run(cli, &mut private_runtime) {
         Ok(code) => {
             tty::restore_terminal();
-            std::process::exit(code);
+            code
         }
         Err(e) => {
             tty::restore_terminal();
-            eprintln!("waytty: {e:#}");
-            std::process::exit(1);
+            tracing::error!("{e:#}");
+            tty::user_message(&format!("waytty: {e:#}"));
+            1
         }
+    };
+    if let Some(dir) = private_runtime {
+        let _ = std::fs::remove_dir_all(dir);
     }
+    std::process::exit(code);
 }
 
-fn default_log_path() -> PathBuf {
-    let dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-    dir.join(format!("waytty-{}.log", std::process::id()))
-}
+fn run(cli: Cli, private_runtime: &mut Option<PathBuf>) -> anyhow::Result<i32> {
+    let launch = session::Launch { argv: cli.command.clone(), env: Vec::new() };
+    *private_runtime = session::ensure_runtime_dir()?;
 
-fn run(cli: Cli) -> anyhow::Result<i32> {
-    let log_path = cli.log.clone().unwrap_or_else(default_log_path);
-    let log_file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log_path)
-        .with_context(|| format!("opening log file {}", log_path.display()))?;
+    let (log_path, exclusive) = match &cli.log {
+        Some(p) => (p.clone(), false),
+        None => (session::default_log_path(private_runtime.is_some())?, true),
+    };
+    let log_file = session::open_log(&log_path, exclusive)?;
     let child_log = log_file.try_clone()?;
+    // From here on, stray stderr output goes to the log, never the terminal.
+    tty::redirect_stderr(&log_file).context("redirecting stderr to the log")?;
     let env_filter = tracing_subscriber::EnvFilter::try_from_env("WAYTTY_LOG")
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
     tracing_subscriber::fmt()
@@ -129,13 +137,32 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
         .with_ansi(false)
         .with_writer(std::sync::Mutex::new(log_file))
         .init();
+    if let Some(d) = private_runtime {
+        tracing::info!("XDG_RUNTIME_DIR was not set; using private {}", d.display());
+    }
+    session::become_subreaper();
+
+    // Block the termination signals (calloop delivers them through a
+    // signalfd) before the terminal goes raw, so a signal during the probe
+    // can't kill us with the terminal left raw. They are handled once the
+    // event loop runs.
+    let signals = Signals::new(&[
+        Signal::SIGINT,
+        Signal::SIGTERM,
+        Signal::SIGHUP,
+        Signal::SIGQUIT,
+        Signal::SIGWINCH,
+        Signal::SIGCHLD,
+    ])?;
+    tty::install_panic_hook();
 
     let tty = tty::Tty::open().context("a controlling terminal (/dev/tty) is required")?;
     if unsafe { libc::isatty(tty.input.as_raw_fd()) } != 1 {
         bail!("/dev/tty is not a terminal");
     }
     tty.enter_raw().context("failed to put the terminal in raw mode")?;
-    tty::install_panic_hook();
+    // Restores on every return path below, including `?`.
+    let _restore = tty::RestoreGuard;
 
     // Live capability probe. Never trust environment variables alone: over
     // SSH, TERM and friends say little about the terminal on the other end.
@@ -239,7 +266,6 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
     state.term.writer_token = Some(token);
 
     // Signals.
-    let signals = Signals::new(&[Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP, Signal::SIGWINCH, Signal::SIGCHLD])?;
     event_loop
         .handle()
         .insert_source(signals, |ev, _, state: &mut State| match ev.signal() {
@@ -254,8 +280,9 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
         .map_err(|e| anyhow::anyhow!("insert signal source: {e}"))?;
 
     // Child.
-    let mut cmd = Command::new(&cli.command[0]);
-    cmd.args(&cli.command[1..])
+    let mut cmd = Command::new(&launch.argv[0]);
+    cmd.args(&launch.argv[1..])
+        .envs(launch.env.iter().map(|(k, v)| (k, v)))
         .env("WAYLAND_DISPLAY", &state.socket_name)
         .env("XDG_SESSION_TYPE", "wayland")
         .env_remove("WAYLAND_SOCKET")
@@ -272,7 +299,8 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
     }
     unsafe {
         cmd.pre_exec(|| {
-            // Own session: the child must never touch our terminal.
+            // Own session and process group: the child must never touch our
+            // terminal, and on exit the whole group is stopped together.
             libc::setsid();
             let mut set: libc::sigset_t = std::mem::zeroed();
             libc::sigemptyset(&mut set);
@@ -282,9 +310,11 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
     }
     let child = cmd
         .spawn()
-        .with_context(|| format!("failed to start {}", cli.command[0].to_string_lossy()))?;
-    state.child_pid = Some(child.id() as i32);
-    tracing::info!(pid = child.id(), "spawned {:?}", cli.command);
+        .with_context(|| format!("failed to start {}", launch.argv[0].to_string_lossy()))?;
+    let pgid = child.id() as i32;
+    state.child_pid = Some(pgid);
+    tty::CHILD_PGID.store(pgid, Ordering::Relaxed);
+    tracing::info!(pid = child.id(), "spawned {:?}", launch.argv);
 
     state.term.kick_writer();
 
@@ -305,44 +335,26 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
         frames = s.frames,
         full_frames = s.full_frames,
         bytes = s.frame_bytes,
-        avg = if s.frames > 0 { s.frame_bytes / s.frames } else { 0 },
+        avg = s.frame_bytes.checked_div(s.frames).unwrap_or(0),
         total_written = state.term.writer.total_written,
         "exiting"
     );
 
     // Leave the terminal in a sane state: finish the escape sequence in
-    // progress, drop the rest, then restore modes.
-    state.term.writer.abandon_queue();
+    // progress, drop the rest, then restore modes (which also closes any
+    // escape or chunked transfer the flush couldn't finish).
+    let dropped = state.term.writer.abandon_queue();
     state.term.writer.flush_blocking(Duration::from_secs(2));
+    if !dropped && state.term.writer.pending() == 0 {
+        state.term.drain_ack(Duration::from_millis(500));
+    }
     tty::restore_terminal();
 
-    let code = match state.exit_code {
-        Some(c) => c,
-        None => {
-            if let Some(pid) = state.child_pid {
-                terminate_child(pid);
-            }
-            0
-        }
-    };
-    Ok(code)
-}
-
-fn terminate_child(pid: i32) {
-    unsafe {
-        libc::kill(pid, libc::SIGTERM);
-    }
-    for _ in 0..50 {
-        let mut status = 0;
-        if unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) } == pid {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(40));
-    }
-    unsafe {
-        libc::kill(pid, libc::SIGKILL);
-        libc::waitpid(pid, std::ptr::null_mut(), 0);
-    }
+    // Stop the whole session, also when the child itself already exited:
+    // desktops leave dozens of helpers behind.
+    session::terminate_session(pgid, Duration::from_secs(3));
+    tty::CHILD_PGID.store(0, Ordering::Relaxed);
+    Ok(state.exit_code.unwrap_or(0))
 }
 
 impl State {

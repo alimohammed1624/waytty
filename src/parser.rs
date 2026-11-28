@@ -5,6 +5,8 @@
 //! to our queries (DSR, DA1, kitty keyboard flags, window/cell pixel sizes,
 //! graphics protocol replies) and, as a fallback, plain legacy bytes.
 
+use std::time::Duration;
+
 /// Functional key codes, using kitty's private-use numbering so that every key
 /// has a single `u32` identity regardless of how the terminal encoded it.
 #[allow(dead_code)]
@@ -171,8 +173,14 @@ pub enum TermEvent {
 #[derive(Default)]
 pub struct Parser {
     buf: Vec<u8>,
-    /// Treat a lone trailing ESC as the Escape key (legacy keyboard mode).
-    pub legacy_escape: bool,
+    /// Legacy keyboard mode (no kitty keyboard protocol). Then a lone ESC
+    /// byte may be the Escape key, and `ESC x` may be Alt+x for any x,
+    /// including the bytes that would otherwise introduce CSI/SS3/DCS/OSC/APC.
+    /// In kitty keyboard mode every key arrives as an escape sequence, so a
+    /// lone ESC is only ever the start of a sequence and is never a key.
+    pub legacy: bool,
+    /// Inside an over-long string sequence: drop bytes up to the next ESC.
+    discarding: bool,
 }
 
 enum Step {
@@ -180,13 +188,33 @@ enum Step {
     Done(usize, Option<TermEvent>),
     /// Need more bytes.
     Incomplete,
+    /// Consumed `n` bytes of an over-long string; discard until the next ESC.
+    Overflow(usize),
 }
 
-const MAX_PENDING: usize = 1 << 20;
+/// Upper bound on buffered, incomplete input.
+const MAX_PENDING: usize = 8192;
+/// Longest string sequence (APC/DCS/OSC/...) we wait for. We only ever expect
+/// short kitty graphics replies; anything longer is dropped.
+const MAX_STRING: usize = 4096;
+/// Legacy mode: how long a lone `ESC` (or `ESC` plus one byte that could
+/// start a sequence) may sit unanswered before it counts as Escape (or Alt+key).
+/// Terminals write a whole key sequence at once, and SSH forwards it in one
+/// packet, so sequences are practically never split at the very first bytes.
+pub const ESC_TIMEOUT: Duration = Duration::from_millis(50);
+/// Legacy mode: a longer partial sequence (e.g. `ESC [ 1 ;`) is a terminal
+/// sequence cut by the link, not typing. Give the rest a generous time to
+/// arrive, then discard it rather than type it.
+pub const STALE_TIMEOUT: Duration = Duration::from_millis(1000);
 
 impl Parser {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A parser for legacy keyboard mode (`true`) or kitty keyboard mode.
+    pub fn with_mode(legacy: bool) -> Self {
+        Parser { legacy, ..Self::default() }
     }
 
     /// Feed raw bytes; complete events are appended to `out`.
@@ -194,31 +222,70 @@ impl Parser {
         self.buf.extend_from_slice(data);
         let mut pos = 0;
         while pos < self.buf.len() {
-            match parse_one(&self.buf[pos..], self.legacy_escape) {
+            if self.discarding {
+                match self.buf[pos..].iter().position(|&c| c == 0x1b) {
+                    Some(n) => {
+                        pos += n;
+                        self.discarding = false;
+                    }
+                    None => {
+                        pos = self.buf.len();
+                        break;
+                    }
+                }
+            }
+            match parse_one(&self.buf[pos..], self.legacy) {
                 Step::Done(n, ev) => {
                     pos += n;
                     if let Some(ev) = ev {
                         out.push(ev);
                     }
                 }
+                Step::Overflow(n) => {
+                    pos += n;
+                    self.discarding = true;
+                }
                 Step::Incomplete => break,
             }
         }
         self.buf.drain(..pos);
         if self.buf.len() > MAX_PENDING {
-            // Garbage (e.g. an unterminated string sequence); don't grow forever.
+            // Garbage; don't grow forever.
             self.buf.clear();
         }
     }
 
-    /// Called after a quiet period: a pending lone ESC is the Escape key.
+    /// How long pending bytes may wait for more input before
+    /// [`Parser::flush_timeout`] resolves them. `None`: wait indefinitely
+    /// (kitty keyboard mode, where pending bytes can only be the start of a
+    /// sequence; a later ESC resynchronizes the parser).
+    pub fn pending_timeout(&self) -> Option<Duration> {
+        if self.buf.is_empty() || !self.legacy {
+            return None;
+        }
+        Some(if self.buf.len() <= 2 { ESC_TIMEOUT } else { STALE_TIMEOUT })
+    }
+
+    /// Called once nothing followed the pending bytes within
+    /// [`Parser::pending_timeout`]: a lone ESC is the Escape key, `ESC x` is
+    /// Alt+x, and anything longer is a cut-off sequence that is dropped.
     pub fn flush_timeout(&mut self, out: &mut Vec<TermEvent>) {
-        if self.buf == [0x1b] {
-            self.buf.clear();
-            out.push(legacy_key(keys::ESCAPE, 0));
+        if !self.legacy {
+            return;
+        }
+        let buf = std::mem::take(&mut self.buf);
+        match buf[..] {
+            [0x1b] => out.push(legacy_key(keys::ESCAPE, 0)),
+            [0x1b, _] => {
+                if let Step::Done(_, Some(ev)) = alt_key(&buf) {
+                    out.push(ev);
+                }
+            }
+            _ => {}
         }
     }
 
+    #[cfg(test)]
     pub fn has_pending(&self) -> bool {
         !self.buf.is_empty()
     }
@@ -228,33 +295,43 @@ fn legacy_key(code: u32, mods: u8) -> TermEvent {
     TermEvent::Key { code, shifted: None, base: None, mods, kind: KeyKind::Press, legacy: true }
 }
 
-fn parse_one(b: &[u8], legacy_escape: bool) -> Step {
+fn parse_one(b: &[u8], legacy: bool) -> Step {
     match b[0] {
         0x1b => {
             if b.len() < 2 {
-                if legacy_escape {
-                    return Step::Done(1, Some(legacy_key(keys::ESCAPE, 0)));
-                }
                 return Step::Incomplete;
             }
             match b[1] {
-                b'[' => parse_csi(b),
-                b'O' => parse_ss3(b),
+                b'[' => parse_csi(b, legacy),
+                b'O' => parse_ss3(b, legacy),
+                // In legacy mode the only string sequences we expect are
+                // kitty graphics replies (`ESC _ G`); anything else is Alt+key.
+                b'_' if legacy => match b.get(2) {
+                    None => Step::Incomplete,
+                    Some(b'G') => parse_string_seq(b),
+                    Some(_) => alt_key(b),
+                },
+                b'P' | b']' | b'^' | b'X' if legacy => alt_key(b),
                 b'_' | b'P' | b']' | b'^' | b'X' => parse_string_seq(b),
-                0x1b => Step::Done(1, Some(legacy_key(keys::ESCAPE, 0))),
-                _ => {
-                    // Alt + key in legacy encoding.
-                    match parse_legacy_byte(&b[1..]) {
-                        Step::Done(n, Some(TermEvent::Key { code, mods, .. })) => {
-                            Step::Done(n + 1, Some(legacy_key(code, mods | mods::ALT)))
-                        }
-                        Step::Done(n, other) => Step::Done(n + 1, other),
-                        Step::Incomplete => Step::Incomplete,
-                    }
-                }
+                0x1b if legacy => Step::Done(1, Some(legacy_key(keys::ESCAPE, 0))),
+                // Kitty keyboard mode: a stray ESC is never a key.
+                0x1b => Step::Done(1, None),
+                _ => alt_key(b),
             }
         }
         _ => parse_legacy_byte(b),
+    }
+}
+
+/// `ESC x`: Alt + key in legacy encoding.
+fn alt_key(b: &[u8]) -> Step {
+    match parse_legacy_byte(&b[1..]) {
+        Step::Done(n, Some(TermEvent::Key { code, mods, .. })) => {
+            Step::Done(n + 1, Some(legacy_key(code, mods | mods::ALT)))
+        }
+        Step::Done(n, other) => Step::Done(n + 1, other),
+        Step::Incomplete => Step::Incomplete,
+        Step::Overflow(n) => Step::Overflow(n + 1),
     }
 }
 
@@ -292,7 +369,7 @@ fn parse_legacy_byte(b: &[u8]) -> Step {
     Step::Done(1, Some(ev))
 }
 
-fn parse_ss3(b: &[u8]) -> Step {
+fn parse_ss3(b: &[u8], legacy: bool) -> Step {
     if b.len() < 3 {
         return Step::Incomplete;
     }
@@ -307,17 +384,25 @@ fn parse_ss3(b: &[u8]) -> Step {
         b'Q' => keys::F1 + 1,
         b'R' => keys::F1 + 2,
         b'S' => keys::F1 + 3,
-        _ => return Step::Done(3, None),
+        // Not SS3 after all: Alt+Shift+O in legacy mode. Never swallow the
+        // byte that follows.
+        _ if legacy => return alt_key(b),
+        _ => return Step::Done(2, None),
     };
     Step::Done(3, Some(legacy_key(code, 0)))
 }
 
 /// APC / DCS / OSC / PM / SOS: skip to the string terminator, decoding kitty
-/// graphics replies on the way.
+/// graphics replies on the way. An ESC that does not start ST cancels the
+/// string (as in a terminal's own parser) and is parsed afresh, so a stray
+/// introducer can't swallow the input that follows.
 fn parse_string_seq(b: &[u8]) -> Step {
     let kind = b[1];
     let mut i = 2;
     while i < b.len() {
+        if i > MAX_STRING {
+            return Step::Overflow(i);
+        }
         if b[i] == 0x07 && kind == b']' {
             return Step::Done(i + 1, None);
         }
@@ -330,6 +415,7 @@ fn parse_string_seq(b: &[u8]) -> Step {
                 let ev = if kind == b'_' { parse_graphics_reply(body) } else { None };
                 return Step::Done(i + 2, ev);
             }
+            return Step::Done(i, None);
         }
         i += 1;
     }
@@ -375,13 +461,17 @@ impl Params {
     }
 }
 
-fn parse_csi(b: &[u8]) -> Step {
+fn parse_csi(b: &[u8], legacy: bool) -> Step {
     // ESC [ <private?> params intermediates final
     let mut i = 2;
     while i < b.len() && !(0x40..=0x7e).contains(&b[i]) {
         if !(0x20..=0x3f).contains(&b[i]) {
-            // Malformed: drop the introducer and resync.
-            return Step::Done(2, None);
+            // Not a CSI. Right after the introducer, in legacy mode, it was
+            // Alt+[; otherwise drop what we have and resync at this byte.
+            if legacy && i == 2 {
+                return alt_key(b);
+            }
+            return Step::Done(i, None);
         }
         i += 1;
     }
@@ -744,16 +834,102 @@ mod tests {
 
     #[test]
     fn lone_escape() {
+        // Kitty keyboard mode: Escape is `CSI 27 u`; a lone ESC is only ever
+        // the start of a sequence, however long the rest takes to arrive.
         let mut p = Parser::new();
         let mut out = Vec::new();
         p.feed(b"\x1b", &mut out);
         assert!(out.is_empty());
+        assert_eq!(p.pending_timeout(), None);
         p.flush_timeout(&mut out);
-        assert!(matches!(out[0], TermEvent::Key { code: keys::ESCAPE, .. }));
+        assert!(out.is_empty());
+        p.feed(b"[97u", &mut out);
+        assert_eq!(out, vec![key(97, 0, KeyKind::Press)]);
 
-        let mut p = Parser { legacy_escape: true, ..Default::default() };
+        // Legacy mode: a lone ESC becomes Escape after the timeout.
+        let mut p = Parser::with_mode(true);
         let mut out = Vec::new();
         p.feed(b"\x1b", &mut out);
+        assert!(out.is_empty());
+        assert_eq!(p.pending_timeout(), Some(ESC_TIMEOUT));
+        p.flush_timeout(&mut out);
         assert!(matches!(out[0], TermEvent::Key { code: keys::ESCAPE, .. }));
+        assert!(!p.has_pending());
+    }
+
+    fn legacy(bytes: &[u8]) -> (Vec<TermEvent>, Parser) {
+        let mut p = Parser::with_mode(true);
+        let mut out = Vec::new();
+        p.feed(bytes, &mut out);
+        (out, p)
+    }
+
+    fn lk(code: u32, mods: u8) -> TermEvent {
+        legacy_key(code, mods)
+    }
+
+    #[test]
+    fn legacy_alt_introducers_do_not_swallow_input() {
+        // Alt+P, Alt+], Alt+^, Alt+X are not DCS/OSC/PM/SOS in legacy mode.
+        let (out, p) = legacy(b"\x1bPabc");
+        assert_eq!(out, vec![lk('p' as u32, mods::ALT | mods::SHIFT), lk(97, 0), lk(98, 0), lk(99, 0)]);
+        assert!(!p.has_pending());
+        let (out, _) = legacy(b"\x1b]x");
+        assert_eq!(out, vec![lk(']' as u32, mods::ALT), lk('x' as u32, 0)]);
+        // Alt+_ unless it is a graphics reply.
+        let (out, _) = legacy(b"\x1b_a");
+        assert_eq!(out, vec![lk('_' as u32, mods::ALT), lk(97, 0)]);
+        let (out, _) = legacy(b"\x1b_Gi=7;OK\x1b\\");
+        assert_eq!(out, vec![TermEvent::GraphicsReply { id: 7, message: "OK".into() }]);
+        // Alt+O followed by a byte that isn't an SS3 final.
+        let (out, _) = legacy(b"\x1bOz");
+        assert_eq!(out, vec![lk('o' as u32, mods::ALT | mods::SHIFT), lk('z' as u32, 0)]);
+        // Alt+[ followed by Enter.
+        let (out, _) = legacy(b"\x1b[\r");
+        assert_eq!(out, vec![lk('[' as u32, mods::ALT), lk(keys::ENTER, 0)]);
+    }
+
+    #[test]
+    fn legacy_timeouts_resolve_pending_bytes() {
+        // Alt+[ typed on its own.
+        let (out, mut p) = legacy(b"\x1b[");
+        assert!(out.is_empty());
+        assert_eq!(p.pending_timeout(), Some(ESC_TIMEOUT));
+        let mut out = Vec::new();
+        p.flush_timeout(&mut out);
+        assert_eq!(out, vec![lk('[' as u32, mods::ALT)]);
+        // A sequence cut by the link waits longer, then is dropped, not typed.
+        let (out, mut p) = legacy(b"\x1b[1;");
+        assert!(out.is_empty());
+        assert_eq!(p.pending_timeout(), Some(STALE_TIMEOUT));
+        let mut out = Vec::new();
+        p.flush_timeout(&mut out);
+        assert!(out.is_empty());
+        assert!(!p.has_pending());
+        // ...but if the rest arrives in time it parses normally.
+        let (_, mut p) = legacy(b"\x1b[1;");
+        let mut out = Vec::new();
+        p.feed(b"5A", &mut out);
+        assert_eq!(out, vec![key(keys::UP, mods::CTRL, KeyKind::Press)]);
+    }
+
+    #[test]
+    fn strings_are_bounded_and_cancelled_by_esc() {
+        // An unterminated string is cancelled by the next ESC.
+        let mut p = Parser::new();
+        let mut out = Vec::new();
+        p.feed(b"\x1bPgarbage\x1b[97u", &mut out);
+        assert_eq!(out, vec![key(97, 0, KeyKind::Press)]);
+        assert!(!p.has_pending());
+        // A huge one is dropped once it exceeds the bound.
+        let mut p = Parser::new();
+        let mut out = Vec::new();
+        let mut junk = b"\x1b]".to_vec();
+        junk.extend(std::iter::repeat_n(b'x', MAX_STRING + 10));
+        p.feed(&junk, &mut out);
+        assert!(out.is_empty());
+        assert!(!p.has_pending());
+        p.feed(b"\x1b[98u", &mut out);
+        assert_eq!(out, vec![key(98, 0, KeyKind::Press)]);
     }
 }

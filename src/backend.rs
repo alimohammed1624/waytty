@@ -2,13 +2,17 @@
 //! buffer and ships the damaged parts to the terminal as kitty graphics.
 //!
 //! Frame pacing: a frame is "in flight" from the moment its bytes are queued
-//! until the terminal answers the DSR (`CSI 5 n`) we append after it. While a
+//! until the terminal answers the tagged ack query we append after it (a
+//! kitty graphics query whose image id carries a per-frame sequence number;
+//! the terminal echoes the id back). Tagging means an ack that arrives after
+//! we gave up waiting is recognized as stale instead of being credited to a
+//! later frame. While a
 //! frame is in flight, nothing new is rendered; damage keeps accumulating in
 //! the damage tracker and is sent as one update when the ack arrives. Client
 //! frame callbacks and presentation feedback are released on the ack, so
 //! clients draw no faster than the terminal (and the link) can display.
 
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::time::{Duration, Instant};
 
 use smithay::{
@@ -43,6 +47,8 @@ use crate::writer::Writer;
 
 /// Give up waiting for a frame ack this long after the frame was fully written.
 const ACK_TIMEOUT: Duration = Duration::from_secs(3);
+/// Image ids of frame-ack queries: this base plus a 16-bit sequence number.
+pub const ACK_ID_BASE: u32 = 0x7a7a_0000;
 /// Max damage rectangles per frame.
 const MAX_RECTS: usize = 12;
 const CLEAR_COLOR: [f32; 4] = [0.12, 0.12, 0.14, 1.0];
@@ -81,8 +87,9 @@ pub struct TermBackend {
     image_live: bool,
 
     pub needs_redraw: bool,
-    /// Number of DSR acks outstanding.
-    in_flight: u32,
+    /// Ack id of the frame in flight, if any.
+    in_flight: Option<u32>,
+    ack_seq: u16,
     /// When the in-flight frame finished writing.
     written_at: Option<Instant>,
     last_frame: Instant,
@@ -90,6 +97,8 @@ pub struct TermBackend {
     frame_callbacks_due: bool,
     seq: u64,
     pointer_shape: &'static str,
+    /// `pointer_shape` changed and hasn't been sent yet.
+    pointer_shape_dirty: bool,
     rgb: Vec<u8>,
     pub stats: Stats,
 }
@@ -102,7 +111,7 @@ impl TermBackend {
             tty,
             writer_token: None,
             writer_enabled: true,
-            parser: Parser::new(),
+            parser: Parser::with_mode(!kitty_kbd),
             last_input: Instant::now(),
             kitty_kbd,
             awaiting_cell_size: false,
@@ -116,13 +125,15 @@ impl TermBackend {
             full_pending: true,
             image_live: false,
             needs_redraw: true,
-            in_flight: 0,
+            in_flight: None,
+            ack_seq: 0,
             written_at: None,
             last_frame: Instant::now() - Duration::from_secs(1),
             pending_feedback: None,
             frame_callbacks_due: false,
             seq: 0,
             pointer_shape: "default",
+            pointer_shape_dirty: false,
             rgb: Vec::new(),
             stats: Stats::default(),
         })
@@ -136,16 +147,50 @@ impl TermBackend {
         Duration::from_secs(1) / self.max_fps
     }
 
-    /// The terminal acknowledged a frame (DSR reply).
-    pub fn ack(&mut self) {
-        self.in_flight = self.in_flight.saturating_sub(1);
-        if self.in_flight == 0 {
+    /// The terminal answered an ack query. Only the reply for the frame in
+    /// flight counts; late replies for frames we gave up on are ignored.
+    pub fn ack(&mut self, id: u32) {
+        if self.in_flight == Some(id) {
+            self.in_flight = None;
             self.written_at = None;
             self.frame_callbacks_due = true;
+        } else {
+            tracing::debug!(id, expected = ?self.in_flight, "ignoring stale frame ack");
+        }
+    }
+
+    /// At shutdown: if the last frame's ack query reached the terminal, wait
+    /// briefly for its reply, so it isn't left in the input queue to be read
+    /// by the shell after we exit.
+    pub fn drain_ack(&mut self, timeout: Duration) {
+        let Some(id) = self.in_flight else { return };
+        let fd = self.tty.input.as_raw_fd();
+        let deadline = Instant::now() + timeout;
+        let mut buf = [0u8; 4096];
+        let mut events = Vec::new();
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                tracing::debug!("no reply to the last frame ack before exit");
+                return;
+            }
+            let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+            if unsafe { libc::poll(&mut pfd, 1, left.as_millis().max(1) as i32) } <= 0 {
+                continue;
+            }
+            let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+            if n <= 0 {
+                continue;
+            }
+            self.parser.feed(&buf[..n as usize], &mut events);
+            if events.drain(..).any(|e| matches!(e, crate::parser::TermEvent::GraphicsReply { id: r, .. } if r == id)) {
+                return;
+            }
         }
     }
 
     /// Set the terminal's mouse pointer shape (OSC 22) to match the client's.
+    /// Only the latest shape is kept; it is sent when the writer is idle.
     pub fn set_pointer_shape(&mut self, image: &CursorImageStatus) {
         let name = match image {
             CursorImageStatus::Named(icon) => icon.name(),
@@ -153,7 +198,14 @@ impl TermBackend {
         };
         if name != self.pointer_shape {
             self.pointer_shape = name;
-            self.writer.push(format!("\x1b]22;{name}\x1b\\").into_bytes());
+            self.pointer_shape_dirty = true;
+        }
+    }
+
+    fn send_pointer_shape(&mut self) {
+        if self.pointer_shape_dirty && self.writer.pending() == 0 {
+            self.pointer_shape_dirty = false;
+            self.writer.push(format!("\x1b]22;{}\x1b\\", self.pointer_shape).into_bytes());
             self.kick_writer();
         }
     }
@@ -162,7 +214,7 @@ impl TermBackend {
     pub fn kick_writer(&mut self) {
         match self.writer.flush() {
             Ok(crate::writer::Flush::Done) => {
-                if self.in_flight > 0 && self.written_at.is_none() {
+                if self.in_flight.is_some() && self.written_at.is_none() {
                     self.written_at = Some(Instant::now());
                 }
             }
@@ -182,10 +234,13 @@ impl TermBackend {
     pub fn next_timeout(&self) -> Option<Duration> {
         let mut t: Option<Duration> = None;
         let mut min = |d: Duration| t = Some(t.map_or(d, |x: Duration| x.min(d)));
-        if self.parser.has_pending() {
-            min(Duration::from_millis(50));
+        if let Some(t) = self.parser.pending_timeout() {
+            min((self.last_input + t).saturating_duration_since(Instant::now()));
         }
-        if self.in_flight > 0 {
+        if self.pointer_shape_dirty && self.writer.pending() == 0 {
+            min(Duration::ZERO);
+        }
+        if self.in_flight.is_some() {
             if let Some(at) = self.written_at {
                 min((at + ACK_TIMEOUT).saturating_duration_since(Instant::now()));
             }
@@ -205,7 +260,8 @@ impl State {
         let now = Instant::now();
         let term = &mut self.term;
 
-        if term.parser.has_pending() && now.duration_since(term.last_input) > Duration::from_millis(50) {
+        let flush_input = term.parser.pending_timeout().is_some_and(|t| now.duration_since(term.last_input) >= t);
+        if flush_input {
             let mut evs = Vec::new();
             term.parser.flush_timeout(&mut evs);
             for ev in evs {
@@ -214,24 +270,24 @@ impl State {
         }
         let term = &mut self.term;
 
-        if term.in_flight > 0 {
-            if let Some(at) = term.written_at {
-                if now.duration_since(at) > ACK_TIMEOUT {
+        if term.in_flight.is_some()
+            && let Some(at) = term.written_at
+                && now.duration_since(at) > ACK_TIMEOUT {
                     tracing::warn!("no frame ack from terminal after {ACK_TIMEOUT:?}; continuing");
-                    term.in_flight = 0;
+                    term.in_flight = None;
                     term.written_at = None;
                     term.frame_callbacks_due = true;
                 }
-            }
-        }
 
         if term.frame_callbacks_due {
             term.frame_callbacks_due = false;
             self.frame_done();
         }
 
+        self.term.send_pointer_shape();
+
         let term = &self.term;
-        let ready = term.in_flight == 0
+        let ready = term.in_flight.is_none()
             && term.writer.pending() == 0
             && now >= term.last_frame + term.frame_interval();
         if term.needs_redraw && ready {
@@ -383,7 +439,9 @@ impl State {
             }
         }
         segs.push(b"\x1b[?2026l".to_vec());
-        segs.push(b"\x1b[5n".to_vec());
+        term.ack_seq = term.ack_seq.wrapping_add(1);
+        let ack_id = ACK_ID_BASE | term.ack_seq as u32;
+        segs.push(kitty::query(ack_id));
 
         let bytes: usize = segs.iter().map(|s| s.len()).sum();
         term.stats.frames += 1;
@@ -400,7 +458,7 @@ impl State {
         }
 
         term.writer.extend(segs);
-        term.in_flight += 1;
+        term.in_flight = Some(ack_id);
         term.written_at = None;
         term.kick_writer();
     }
