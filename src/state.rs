@@ -32,6 +32,9 @@ use smithay::{
         shm::ShmState,
         socket::ListeningSocketSource,
         viewporter::ViewporterState,
+        single_pixel_buffer::SinglePixelBufferState,
+        keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitState,
+        xdg_toplevel_icon::XdgToplevelIconManager,
     },
 };
 
@@ -64,6 +67,9 @@ pub struct State {
     pub pointer_constraints_state: PointerConstraintsState,
     pub pointer_gestures_state: PointerGesturesState,
     pub cursor_shape_state: CursorShapeManagerState,
+    pub single_pixel_buffer_state: SinglePixelBufferState,
+    pub keyboard_shortcuts_inhibit_state: KeyboardShortcutsInhibitState,
+    pub xdg_toplevel_icon_manager: XdgToplevelIconManager,
 
     pub seat: Seat<State>,
     pub cursor_status: CursorImageStatus,
@@ -110,6 +116,9 @@ impl State {
         let pointer_constraints_state = PointerConstraintsState::new::<Self>(&dh);
         let pointer_gestures_state = PointerGesturesState::new::<Self>(&dh);
         let cursor_shape_state = CursorShapeManagerState::new::<Self>(&dh);
+        let single_pixel_buffer_state = SinglePixelBufferState::new::<Self>(&dh);
+        let keyboard_shortcuts_inhibit_state = KeyboardShortcutsInhibitState::new::<Self>(&dh);
+        let xdg_toplevel_icon_manager = XdgToplevelIconManager::new::<Self>(&dh);
 
         let mut seat_state = SeatState::new();
         let mut seat: Seat<Self> = seat_state.new_wl_seat(&dh, "seat0");
@@ -175,6 +184,9 @@ impl State {
             pointer_constraints_state,
             pointer_gestures_state,
             cursor_shape_state,
+            single_pixel_buffer_state,
+            keyboard_shortcuts_inhibit_state,
+            xdg_toplevel_icon_manager,
             seat,
             cursor_status: CursorImageStatus::default_named(),
             pressed_keys: HashSet::new(),

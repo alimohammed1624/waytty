@@ -1,14 +1,39 @@
-//! Everything about the session around the compositor: the runtime
-//! directory, the log file and stopping the child's whole process tree.
+//! Everything about the session around the compositor: desktop presets,
+//! isolation directories, the runtime directory, the log file and stopping
+//! the child's whole process tree.
 
 use std::collections::{HashMap, HashSet};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use anyhow::Context;
+use anyhow::{Context, bail};
+use clap::ValueEnum;
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+pub enum Desktop {
+    /// labwc (wlroots, stacking).
+    Labwc,
+    /// sway (wlroots, tiling).
+    Sway,
+    /// KDE Plasma 6 (KWin), started with its own D-Bus session.
+    Kde,
+    /// GNOME (not supported yet).
+    Gnome,
+}
+
+impl Desktop {
+    pub fn name(self) -> &'static str {
+        match self {
+            Desktop::Labwc => "labwc",
+            Desktop::Sway => "sway",
+            Desktop::Kde => "kde",
+            Desktop::Gnome => "gnome",
+        }
+    }
+}
 
 /// What to run, and the extra environment for it.
 pub struct Launch {
@@ -38,6 +63,80 @@ fn private_dir(dir: &Path) -> anyhow::Result<()> {
         .mode(0o700)
         .create(dir)
         .with_context(|| format!("creating {}", dir.display()))
+}
+
+/// The command and environment for `--desktop` / `COMMAND`, plus isolation.
+pub fn launch(desktop: Option<Desktop>, command: &[OsString], isolate: bool) -> anyhow::Result<Launch> {
+    let mut env: Vec<(OsString, OsString)> = Vec::new();
+    let argv: Vec<OsString> = match desktop {
+        None => command.to_vec(),
+        Some(Desktop::Gnome) => bail!("--desktop gnome is not yet supported"),
+        Some(Desktop::Labwc) => vec!["labwc".into()],
+        Some(Desktop::Sway) => vec!["sway".into()],
+        Some(Desktop::Kde) => {
+            // Plasma's default boot hands the session to the systemd user
+            // manager, which is shared with the real machine's session and
+            // usually absent over SSH. `systemdBoot=false` makes
+            // startplasma run everything as its own children instead. The
+            // setting comes from a private config dir in front of
+            // XDG_CONFIG_DIRS, so the user's ~/.config is not touched.
+            let dir = state_dir()?.join("kde-xdg");
+            private_dir(&dir)?;
+            std::fs::write(dir.join("startkderc"), "[General]\nsystemdBoot=false\n")
+                .context("writing startkderc")?;
+            let mut dirs = dir.into_os_string();
+            dirs.push(":");
+            dirs.push(std::env::var_os("XDG_CONFIG_DIRS").unwrap_or_else(|| "/etc/xdg".into()));
+            env.push(("XDG_CONFIG_DIRS".into(), dirs));
+            vec!["dbus-run-session".into(), "--".into(), "startplasma-wayland".into()]
+        }
+    };
+    if argv.is_empty() {
+        bail!("no command given (use --desktop or `waytty -- COMMAND`)");
+    }
+    if let Some(d) = desktop {
+        // Friendly error before the terminal is touched.
+        let needed: &[&str] = match d {
+            Desktop::Kde => &["dbus-run-session", "startplasma-wayland"],
+            _ => &[],
+        };
+        for prog in needed.iter().map(OsStr::new).chain(std::iter::once(argv[0].as_os_str())) {
+            if find_in_path(prog).is_none() {
+                bail!("--desktop {}: `{}` is not installed (not found in PATH)", d.name(), prog.to_string_lossy());
+            }
+        }
+    }
+    if isolate {
+        let name = match desktop {
+            Some(d) => d.name().to_string(),
+            None => Path::new(&argv[0])
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "default".into()),
+        };
+        let root = state_dir()?.join("isolate").join(name);
+        for (var, sub) in [
+            ("XDG_CONFIG_HOME", "config"),
+            ("XDG_DATA_HOME", "data"),
+            ("XDG_STATE_HOME", "state"),
+            ("XDG_CACHE_HOME", "cache"),
+        ] {
+            let d = root.join(sub);
+            private_dir(&d)?;
+            env.push((var.into(), d.into_os_string()));
+        }
+    }
+    Ok(Launch { argv, env })
+}
+
+fn find_in_path(prog: &OsStr) -> Option<PathBuf> {
+    if prog.as_encoded_bytes().contains(&b'/') {
+        return Path::new(prog).is_file().then(|| PathBuf::from(prog));
+    }
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path).map(|d| d.join(prog)).find(|p| {
+        std::fs::metadata(p).is_ok_and(|m| m.is_file() && std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o111 != 0)
+    })
 }
 
 /// Make sure `XDG_RUNTIME_DIR` is usable. If it is unset (e.g. sshd without

@@ -31,6 +31,7 @@ use smithay::reexports::{
 };
 
 use crate::backend::TermBackend;
+use crate::session::Desktop;
 use crate::state::{Options, State};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
@@ -42,8 +43,8 @@ enum GraphicsMode {
 }
 
 /// A Wayland compositor that renders to the terminal using the kitty graphics
-/// protocol. Spawns COMMAND with WAYLAND_DISPLAY pointing at it and exits
-/// when it exits. Press Ctrl+Alt+Shift+Q to quit.
+/// protocol. Spawns COMMAND (or the --desktop preset) with WAYLAND_DISPLAY
+/// pointing at it and exits when it exits. Press Ctrl+Alt+Shift+Q to quit.
 #[derive(ClapParser, Debug)]
 #[command(
     name = "waytty",
@@ -51,9 +52,17 @@ enum GraphicsMode {
     about,
     long_about = None,
     trailing_var_arg = true,
-    after_help = "Press Ctrl+Alt+Shift+Q to quit. Example: waytty -- labwc"
+    after_help = "Press Ctrl+Alt+Shift+Q to quit. Examples: waytty --desktop kde, waytty -- labwc"
 )]
 struct Cli {
+    /// Run a desktop preset instead of COMMAND.
+    #[arg(long, value_enum, conflicts_with = "command")]
+    desktop: Option<Desktop>,
+
+    /// Give the nested session private XDG config/data/state/cache dirs under
+    /// waytty's state dir (~/.local/state/waytty/isolate/<name>).
+    #[arg(long)]
+    isolate: bool,
 
     /// Graphics protocol selection.
     #[arg(long, value_enum, default_value_t = GraphicsMode::Auto)]
@@ -93,12 +102,16 @@ struct Cli {
     no_wlr_env: bool,
 
     /// Command to run inside waytty, e.g. `labwc`.
-    #[arg(required = true, num_args = 1.., value_name = "COMMAND")]
+    #[arg(required_unless_present = "desktop", num_args = 1.., value_name = "COMMAND")]
     command: Vec<OsString>,
 }
 
 fn main() {
     let cli = Cli::parse();
+    if cli.desktop == Some(Desktop::Gnome) {
+        eprintln!("waytty: --desktop gnome is not yet supported");
+        std::process::exit(1);
+    }
     let mut private_runtime = None;
     let code = match run(cli, &mut private_runtime) {
         Ok(code) => {
@@ -119,7 +132,7 @@ fn main() {
 }
 
 fn run(cli: Cli, private_runtime: &mut Option<PathBuf>) -> anyhow::Result<i32> {
-    let launch = session::Launch { argv: cli.command.clone(), env: Vec::new() };
+    let launch = session::launch(cli.desktop, &cli.command, cli.isolate)?;
     *private_runtime = session::ensure_runtime_dir()?;
 
     let (log_path, exclusive) = match &cli.log {

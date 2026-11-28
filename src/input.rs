@@ -32,7 +32,12 @@ impl State {
     pub fn handle_term_event(&mut self, ev: TermEvent) {
         // Never log key events: they are the user's keystrokes. (At trace
         // level, send_key logs evdev keycodes only.)
-        if !matches!(ev, TermEvent::Key { .. } | TermEvent::Mouse { action: MouseAction::Motion, .. }) {
+        let noisy = match &ev {
+            TermEvent::Key { .. } | TermEvent::Mouse { action: MouseAction::Motion, .. } => true,
+            TermEvent::GraphicsReply { id, .. } => id & 0xffff_0000 == crate::backend::ACK_ID_BASE,
+            _ => false,
+        };
+        if !noisy {
             tracing::debug!(?ev, "terminal event");
         }
         match ev {

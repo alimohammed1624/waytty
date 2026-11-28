@@ -477,3 +477,17 @@ impl PointerConstraintsHandler for State {
 
 delegate_pointer_constraints!(State);
 
+// Globals KWin's wayland backend requires from its host.
+smithay::delegate_single_pixel_buffer!(State);
+impl smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitHandler for State {
+    fn keyboard_shortcuts_inhibit_state(&mut self) -> &mut smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitState {
+        &mut self.keyboard_shortcuts_inhibit_state
+    }
+    fn new_inhibitor(&mut self, inhibitor: smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitor) {
+        // waytty has no shortcuts of its own besides the quit combo; always grant.
+        inhibitor.activate();
+    }
+}
+smithay::delegate_keyboard_shortcuts_inhibit!(State);
+impl smithay::wayland::xdg_toplevel_icon::XdgToplevelIconHandler for State {}
+smithay::delegate_xdg_toplevel_icon!(State);
