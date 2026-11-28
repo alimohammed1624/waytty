@@ -365,6 +365,12 @@ Isolated, the nested session gets:
   sockets, keyring or systemd user manager. Nested sessions have no sound.
 * No logind session (see [GNOME](#gnome)), so it can't lock your real
   session, set its idle state or take its sleep inhibitors.
+* No password or authentication dialogs. Isolated Plasma has KWallet turned
+  off, so the Secret Service (and the portal's secret API) isn't available
+  in it: apps that keep passwords there can't store or read them, and
+  nothing prompts for a wallet password. That is deliberate. Plasma's
+  polkit agent and lock screen are off in every mode (see
+  [Desktops](#desktops)).
 * Mesa's shader cache turned off: programs with file capabilities, such as
   `kwin_wayland` (`cap_sys_nice`), ignore `XDG_CACHE_HOME` and would
   otherwise write it to your real `~/.cache`.
