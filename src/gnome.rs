@@ -698,6 +698,8 @@ pub struct Gnome {
     frames: Rc<RefCell<Frames>>,
     resize_timer: Option<RegistrationToken>,
     pointer: Option<(f64, f64)>,
+    /// The pointer was moved out of the hot corner (see `init_pointer`).
+    pointer_moved_out: bool,
     call_failed: bool,
 }
 
@@ -745,6 +747,11 @@ impl Gnome {
         if std::mem::take(&mut f.fresh) {
             self.core.term.needs_redraw = true;
         }
+        if f.received > 0 && !self.pointer_moved_out && self.remote.is_some() {
+            drop(f);
+            self.init_pointer();
+            f = self.frames.borrow_mut();
+        }
         if let Some(e) = f.error.take() {
             drop(f);
             self.core.fail(e);
@@ -760,6 +767,29 @@ impl Gnome {
             && !std::mem::replace(&mut self.call_failed, true)
         {
             tracing::warn!("{method} failed: {e}");
+        }
+    }
+
+    /// GNOME's pointer starts at (0, 0), inside the hot corner's pressure
+    /// barriers. The first absolute motion away from there is held by the
+    /// barrier and counts as pushing into the corner, so it toggles the
+    /// overview. If that first motion is the user reaching for a window,
+    /// the overview opens under the pointer and their click lands on it
+    /// (closing it) instead of on the window. So once the virtual monitor
+    /// exists (the first frame), slide the pointer out along the top edge,
+    /// which doesn't push against the barriers, and then to the middle.
+    fn init_pointer(&mut self) {
+        let (w, h) = match self.frames.borrow().size {
+            (0, _) | (_, 0) => self.core.term.size,
+            s => s,
+        };
+        let Some(r) = &self.remote else { return };
+        self.pointer_moved_out = true;
+        let path = r.stream_path.as_str().to_owned();
+        let center = ((w / 2) as f64, (h / 2) as f64);
+        self.pointer = Some(center);
+        for p in [(center.0, 0.0), center] {
+            self.call("NotifyPointerMotionAbsolute", &(path.as_str(), p.0, p.1));
         }
     }
 
@@ -843,9 +873,7 @@ impl Guest for Gnome {
     fn mouse(&mut self, action: MouseAction, x: i32, y: i32) {
         let Some(r) = &self.remote else { return };
         let pos = self.to_stream(x, y);
-        if !matches!(action, MouseAction::Motion) {
-            tracing::trace!(?action, ?pos, "pointer");
-        }
+        tracing::trace!(?action, x, y, ?pos, "pointer");
         if self.pointer != Some(pos) || matches!(action, MouseAction::Motion) {
             self.pointer = Some(pos);
             let path = r.stream_path.as_str().to_owned();
@@ -955,6 +983,7 @@ pub fn run(term: TermBackend, signals: Signals, mut child: Command, opts: &Optio
         frames: Rc::new(RefCell::new(Frames::default())),
         resize_timer: None,
         pointer: None,
+        pointer_moved_out: false,
         call_failed: false,
     };
     guest::run(event_loop, &mut g, signals, child)

@@ -386,10 +386,11 @@ loopback, using the per-frame byte counts from `WAYTTY_LOG=debug`:
   local machine, no touch and no tablets.
 * **GNOME.** Startup takes a few seconds and starts GNOME's usual services
   (Evolution, GOA, gvfs, portals). There is no sound. The cursor shape
-  inside GNOME isn't shown (your terminal's pointer stays an arrow). In
-  testing, the first click into a freshly launched window was sometimes
-  ignored while the second worked; clicks on the shell itself always
-  worked.
+  inside GNOME isn't shown (your terminal's pointer stays an arrow).
+  GNOME's pointer starts in the hot corner, and the first move out of it
+  would open the overview, so waytty moves it to the middle of the screen
+  (along the top edge, which doesn't trigger the corner) once the virtual
+  monitor exists.
 * **Fonts look large in nested labwc.** wlroots reports a physical size of 0
   mm for nested outputs, and some apps pick a larger default font then.
 
@@ -434,7 +435,10 @@ the runtime dir and its FUSE mounts gone, and `stty` back to `icanon echo`.
 The real session's logind `LockedHint` stayed `no` throughout. A labwc run
 on the same build confirmed the Smithay path still works.
 
-`--no-isolate` was
+With `WAYLAND_DEBUG=1` on fresh foot windows, the first click reached the
+window every time (`wl_pointer.button`, then `set_maximized`): four fresh
+windows over two sessions, each session's first pointer input included,
+plus one in a `--no-isolate` session. `--no-isolate` was
 checked by reading gnome-shell's `/proc/<pid>/environ` (no `XDG_*_HOME`
 overrides; `XDG_SESSION_ID=waytty-no-session` still set) and seeing the
 real profile's dock and wallpaper. `lock-enabled` read `false` and was not
