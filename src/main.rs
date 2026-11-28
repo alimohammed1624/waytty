@@ -192,12 +192,8 @@ fn main() {
             1
         }
     };
-    if let Some(dir) = cleanup.child_runtime {
-        session::remove_runtime_dir(&dir);
-    }
-    if let Some(dir) = cleanup.private_runtime {
-        let _ = std::fs::remove_dir_all(dir);
-    }
+    // The panic hook does the same after its teardown.
+    session::remove_runtime_dirs();
     std::process::exit(code);
 }
 
@@ -266,7 +262,8 @@ fn parse_scale(s: &str) -> Result<f64, String> {
     }
 }
 
-/// Directories to remove on exit.
+/// Runtime dirs made for this run (`session::remove_runtime_dirs` removes
+/// them on exit).
 #[derive(Default)]
 struct Cleanup {
     private_runtime: Option<PathBuf>,

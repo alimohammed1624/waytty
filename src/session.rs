@@ -388,13 +388,49 @@ pub fn launch(desktop: Option<Desktop>, command: &[OsString], isolate: bool) -> 
 /// A private runtime dir for an isolated session,
 /// `$XDG_RUNTIME_DIR/waytty-<pid>`, mode 0700. Keeps the session off the
 /// real session's sockets (its bus, PipeWire and PulseAudio, the systemd
-/// user manager, the keyring). The caller removes it on exit with
-/// `remove_runtime_dir`.
+/// user manager, the keyring). `remove_runtime_dirs` removes it on exit.
 pub fn child_runtime_dir(prefix: &str) -> anyhow::Result<PathBuf> {
     let base = std::env::var_os("XDG_RUNTIME_DIR").context("XDG_RUNTIME_DIR is not set")?;
     let rt = PathBuf::from(base).join(format!("{prefix}-{}", std::process::id()));
     DirBuilder::new().mode(0o700).create(&rt).with_context(|| format!("creating {}", rt.display()))?;
+    register_runtime_dir(&rt);
     Ok(rt)
+}
+
+/// Runtime dirs waytty created, in creation order, with their device and
+/// inode: `remove_runtime_dirs` removes them on exit, also from the panic
+/// hook.
+static RUNTIME_DIRS: Mutex<Vec<(PathBuf, u64, u64)>> = Mutex::new(Vec::new());
+
+fn register_runtime_dir(dir: &Path) {
+    use std::os::unix::fs::MetadataExt;
+    if let Ok(m) = std::fs::symlink_metadata(dir) {
+        RUNTIME_DIRS.lock().unwrap_or_else(|p| p.into_inner()).push((dir.to_path_buf(), m.dev(), m.ino()));
+    }
+}
+
+/// Remove the runtime dirs waytty created (newest first, so a session dir
+/// goes before a private `XDG_RUNTIME_DIR` holding it). Only a directory
+/// that is still the one created (same device and inode, not a symlink) is
+/// removed, and `remove_runtime_dir` doesn't follow symlinks inside it.
+/// Call only once the session's processes are gone. Allocates (and may run
+/// `fusermount`): in the panic hook it runs after teardown, like the
+/// panic message itself.
+pub fn remove_runtime_dirs() {
+    use std::os::unix::fs::MetadataExt;
+    let dirs = match RUNTIME_DIRS.try_lock() {
+        Ok(mut d) => std::mem::take(&mut *d),
+        Err(std::sync::TryLockError::Poisoned(p)) => std::mem::take(&mut *p.into_inner()),
+        // Another thread is registering or removing: leave it to that one.
+        Err(std::sync::TryLockError::WouldBlock) => return,
+    };
+    for (dir, dev, ino) in dirs.iter().rev() {
+        match std::fs::symlink_metadata(dir) {
+            Ok(m) if m.is_dir() && m.dev() == *dev && m.ino() == *ino => remove_runtime_dir(dir),
+            Ok(_) => tracing::warn!("not removing {}: it was replaced", dir.display()),
+            Err(_) => {}
+        }
+    }
 }
 
 /// Make waytty's socket `socket_name` (in the real runtime dir) reachable
@@ -478,7 +514,7 @@ pub fn find_in_path(prog: &OsStr) -> Option<PathBuf> {
 
 /// Make sure `XDG_RUNTIME_DIR` is usable. If it is unset (e.g. sshd without
 /// PAM), create a private 0700 directory and use it. Returns that directory,
-/// which the caller removes on exit.
+/// which `remove_runtime_dirs` removes on exit.
 pub fn ensure_runtime_dir() -> anyhow::Result<Option<PathBuf>> {
     if std::env::var_os("XDG_RUNTIME_DIR").is_some_and(|d| Path::new(&d).is_dir()) {
         return Ok(None);
@@ -496,6 +532,7 @@ pub fn ensure_runtime_dir() -> anyhow::Result<Option<PathBuf>> {
     let dir = PathBuf::from(unsafe { OsString::from_encoded_bytes_unchecked(template) });
     // Single-threaded at this point.
     unsafe { std::env::set_var("XDG_RUNTIME_DIR", &dir) };
+    register_runtime_dir(&dir);
     Ok(Some(dir))
 }
 

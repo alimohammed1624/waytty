@@ -145,6 +145,9 @@ pub fn user_message(msg: &str) {
     }
 }
 
+/// Set by the first panic.
+static PANICKED: AtomicBool = AtomicBool::new(false);
+
 /// Process group of the child, for the panic hook.
 pub static CHILD_PGID: AtomicI32 = AtomicI32::new(0);
 
@@ -319,8 +322,9 @@ fn take_termination_signal() -> Option<i32> {
 
 /// Install a panic hook that restores the terminal, stops the child's whole
 /// session (the same teardown as a normal exit: descendants, tagged
-/// processes, SIGTERM, grace period, SIGKILL; allocation-free and bounded)
-/// and reports the panic (in the log, and briefly on the terminal).
+/// processes, SIGTERM, grace period, SIGKILL; allocation-free and bounded),
+/// removes waytty's private runtime dirs and reports the panic (in the log,
+/// and briefly on the terminal).
 pub fn install_panic_hook() {
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -330,6 +334,12 @@ pub fn install_panic_hook() {
         let pgid = CHILD_PGID.swap(0, Ordering::Relaxed);
         if pgid > 0 {
             crate::session::terminate_session(pgid, crate::session::TEARDOWN_GRACE);
+        }
+        // Only the first panic: a later one may come while that one's
+        // teardown is still running.
+        if !PANICKED.swap(true, Ordering::Relaxed) {
+            // The processes are gone (or were never started).
+            crate::session::remove_runtime_dirs();
         }
         tracing::error!("panic: {info}");
         prev(info);
