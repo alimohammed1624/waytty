@@ -9,9 +9,11 @@ mod input;
 mod keymap;
 mod kitty;
 mod parser;
+mod pick;
 mod session;
 mod state;
 mod tty;
+mod wmdefault;
 mod writer;
 mod xkb_fallback;
 
@@ -44,9 +46,8 @@ enum GraphicsMode {
 
 /// A Wayland compositor that renders to the terminal using the kitty graphics
 /// protocol. Spawns COMMAND (or the --desktop preset) with WAYLAND_DISPLAY
-/// pointing at it and exits when it exits. With neither, runs the desktop
-/// chosen by the installer, else the first installed of labwc, sway, kde,
-/// gnome and weston; `--desktop gnome` instead runs
+/// pointing at it and exits when it exits. With neither, runs your own
+/// desktop (see --desktop); `--desktop gnome` instead runs
 /// GNOME Shell headless and shows it through its remote-desktop API. Press
 /// Ctrl+Alt+Shift+Q to quit.
 #[derive(ClapParser, Debug)]
@@ -59,9 +60,9 @@ enum GraphicsMode {
     after_help = "Press Ctrl+Alt+Shift+Q to quit. Examples: waytty, waytty --desktop kde, waytty -- labwc"
 )]
 struct Cli {
-    /// Run a desktop preset instead of COMMAND [default: the one in
-    /// ~/.config/waytty/desktop, else the first installed of labwc, sway,
-    /// kde, gnome, weston].
+    /// Run a desktop preset instead of COMMAND [default: `desktop=NAME` in
+    /// ~/.config/waytty/desktop, else the desktop of your own graphical
+    /// login, else the first installed of kde, gnome, labwc, sway, weston].
     #[arg(long, value_enum, conflicts_with = "command")]
     desktop: Option<Desktop>,
 
@@ -159,6 +160,27 @@ fn require_libpipewire() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// KWin 6.8 dropped its QPainter renderer: nested, it composites with OpenGL
+/// only, and only if the host offers linux-dmabuf naming a render node it can
+/// open. Without that it quits ("The used windowing system requires
+/// compositing") and the screen stays black. So for Plasma, waytty offers
+/// linear dmabufs on the first usable render node and reads them with the CPU.
+fn kde_render_node() -> Option<libc::dev_t> {
+    match state::find_render_node() {
+        Some((path, dev)) => {
+            tracing::info!("KDE: using render node {} for KWin", path.display());
+            Some(dev)
+        }
+        None => {
+            tracing::warn!(
+                "KDE: no usable /dev/dri/renderD* node; KWin 6.8 and newer need one when nested \
+                 and will show a black screen"
+            );
+            None
+        }
+    }
+}
+
 /// Directories to remove on exit.
 #[derive(Default)]
 struct Cleanup {
@@ -170,12 +192,18 @@ fn run(cli: Cli, cleanup: &mut Cleanup) -> anyhow::Result<i32> {
     // A second GNOME on the user's own config would share dconf, GOA,
     // Evolution and Tracker data with their real session, so GNOME is
     // isolated by default.
+    let mut notes = Vec::new();
     let desktop = match cli.desktop {
-        None if cli.command.is_empty() => Some(session::default_desktop()?),
+        None if cli.command.is_empty() => {
+            let (d, why) = pick::default_desktop()?;
+            notes.push(format!("desktop: {} ({why})", d.name()));
+            Some(d)
+        }
         d => d,
     };
     let isolate = if desktop == Some(Desktop::Gnome) { !cli.no_isolate } else { cli.isolate };
-    let mut launch = session::launch(desktop, &cli.command, isolate)?;
+    let (mut launch, launch_notes) = session::launch(desktop, &cli.command, isolate)?;
+    notes.extend(launch_notes);
     cleanup.private_runtime = session::ensure_runtime_dir()?;
 
     let (log_path, exclusive) = match &cli.log {
@@ -195,6 +223,9 @@ fn run(cli: Cli, cleanup: &mut Cleanup) -> anyhow::Result<i32> {
         .init();
     if let Some(d) = &cleanup.private_runtime {
         tracing::info!("XDG_RUNTIME_DIR was not set; using private {}", d.display());
+    }
+    for note in &notes {
+        tracing::info!("{note}");
     }
     session::become_subreaper();
 
@@ -283,6 +314,7 @@ fn run(cli: Cli, cleanup: &mut Cleanup) -> anyhow::Result<i32> {
         repeat_delay: 600,
         // Repeat comes from the terminal's own key-repeat events.
         repeat_rate: 0,
+        dmabuf_device: if desktop == Some(Desktop::Kde) { kde_render_node() } else { None },
     };
     let mut state = State::new(display, event_loop.handle(), event_loop.get_signal(), term, &opts)?;
     tracing::info!("listening on WAYLAND_DISPLAY={}", state.socket_name.to_string_lossy());

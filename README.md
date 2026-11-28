@@ -68,17 +68,18 @@ there's no sudo, or you decline, it installs to `~/.local/bin` and adds that
 to `PATH` in `~/.profile` (and `~/.bashrc`/`~/.zshrc` if you have them).
 
 If none of labwc, sway, KDE Plasma, GNOME or Weston is installed, it
-installs labwc and foot with apt, dnf, pacman or zypper (Weston where labwc
-isn't packaged, such as Ubuntu 22.04 and Debian 12), and records the choice in
-`~/.config/waytty/desktop`. Without root or sudo it skips this and says what
-to install. `waytty` with no arguments runs the recorded desktop, or else the
-first installed of labwc, sway, kde, gnome and weston.
+installs labwc, foot and swaybg with apt, dnf, pacman or zypper (Weston where
+labwc isn't packaged, such as Ubuntu 22.04 and Debian 12), and pins that
+choice in `~/.config/waytty/desktop`. Without root or sudo it skips this and
+says what to install. If a desktop is already installed it pins nothing
+(unless you set `WAYTTY_DESKTOP`), and `waytty` picks your own desktop when
+it starts; see [Which desktop plain `waytty` runs](#which-desktop-plain-waytty-runs).
 
 | Variable | Effect |
 | --- | --- |
 | `WAYTTY_VERSION=v0.1.1` | Install that release instead of the latest |
 | `WAYTTY_INSTALL_DIR=DIR` | Install the binary to `DIR` |
-| `WAYTTY_DESKTOP=labwc\|sway\|kde\|gnome\|weston\|none` | Desktop to install (`kde` installs the Plasma workspace and KWin; `gnome` installs gnome-shell, PipeWire, WirePlumber, dconf and dbus) |
+| `WAYTTY_DESKTOP=labwc\|sway\|kde\|gnome\|weston\|none` | Desktop to install if needed and pin for plain `waytty` (`kde` installs the Plasma workspace and KWin; `gnome` installs gnome-shell, PipeWire, WirePlumber, dconf and dbus) |
 | `WAYTTY_NO_SUDO=1` | Never use sudo |
 
 For example: `curl -fsSL ... | WAYTTY_DESKTOP=sway sh`.
@@ -138,8 +139,8 @@ kitten ssh myserver      # plain `ssh` works too
 waytty                   # or: waytty --desktop sway, waytty -- labwc
 ```
 
-With no arguments waytty runs the installer's desktop (see
-[Install](#install)). waytty spawns the command with `WAYLAND_DISPLAY` pointing at itself and exits
+With no arguments waytty runs your own desktop (see
+[below](#which-desktop-plain-waytty-runs)). waytty spawns the command with `WAYLAND_DISPLAY` pointing at itself and exits
 when the command exits. The command can be any Wayland client: `waytty -- foot`
 gives you one fullscreen foot window and no desktop.
 
@@ -147,6 +148,27 @@ For wlroots compositors, waytty sets `WLR_BACKENDS=wayland`,
 `WLR_RENDERER=pixman` and `WLR_NO_HARDWARE_CURSORS=1` unless you already set
 them (opt out with `--no-wlr-env`). It also unsets `DISPLAY`. The child's
 stdout and stderr go to the log file, never to your terminal.
+
+### Which desktop plain `waytty` runs
+
+Without `--desktop` or a command, waytty runs the first of these that is
+installed (the log says which one it picked and why):
+
+1. **A pin:** a `desktop=NAME` line in `~/.config/waytty/desktop`
+   (`$XDG_CONFIG_HOME/waytty/desktop`). The installer writes one only when it
+   installed that desktop itself or you set `WAYTTY_DESKTOP`. Write one
+   yourself to choose, e.g. `echo desktop=sway > ~/.config/waytty/desktop`;
+   delete it to go back to automatic.
+2. **Your own desktop:** the desktop of your graphical login sessions
+   (logind's `Desktop`, else `XDG_CURRENT_DESKTOP` of your processes in that
+   session; local sessions first), then the session AccountsService
+   remembers for you, then the display manager's default session (GDM's
+   `DefaultSession`, LightDM's `user-session`). So on a machine where you
+   use Plasma or GNOME, you get Plasma or GNOME.
+3. **An old pin:** a bare `NAME` in that file, as waytty 0.1.1's installer
+   wrote it whenever any desktop was installed, is only a hint now.
+4. **Full desktops before window managers:** kde, gnome, labwc, sway,
+   weston.
 
 ### Desktops
 
@@ -156,19 +178,42 @@ stdout and stderr go to the log file, never to your terminal.
 | Preset | Runs | Notes |
 | --- | --- | --- |
 | `labwc` | `labwc` | Stacking wlroots compositor. Right-click the desktop for its menu. |
-| `sway` | `sway` | Tiling wlroots compositor; uses your sway config. |
-| `kde` | `dbus-run-session -- startplasma-wayland` | KDE Plasma 6 (tested with 6.7). KWin picks its QPainter renderer by itself. |
+| `sway` | `sway` | Tiling wlroots compositor. |
+| `kde` | `dbus-run-session -- startplasma-wayland` | KDE Plasma 6 (tested with 6.7 and 6.8). KWin 6.8+ needs a GPU render node; see below. |
 | `gnome` | `dbus-run-session` with `pipewire`, `wireplumber` and `gnome-shell --headless` | GNOME Shell, viewed through its remote-desktop API rather than nested. Isolated unless `--no-isolate`. See [GNOME](#gnome). |
 | `weston` | `weston --use-pixman` | Weston's desktop shell; its panel has a terminal launcher. The installer's fallback where labwc isn't packaged. |
 
+labwc, sway and Weston use your own config if you have one
+(`~/.config/labwc/`, `~/.config/sway/config` or `~/.sway/config`,
+`~/.config/weston.ini`; with `--isolate`, the isolated config dir). If you
+don't, waytty writes a default config to
+`~/.local/state/waytty/default-config/<name>/` and starts the WM with it, so
+you never get a bare black screen: a coloured background (labwc uses
+`swaybg` for it, if installed), a terminal on startup (foot, else
+alacritty, kitty, wezterm, konsole or xterm) showing a short hint about the
+WM's menu or keys and <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>Q</kbd>,
+and for labwc a right-click menu with Terminal and Exit.
+
 For `kde`, Plasma normally hands the session to the systemd user manager,
-which over SSH is usually missing or shared with the machine's own session.
-waytty starts it with `[General] systemdBoot=false` instead, so every Plasma
-process is waytty's descendant. The setting comes from a private `startkderc`
-in `~/.local/state/waytty/kde-xdg/`, placed in front of `XDG_CONFIG_DIRS`, so
-your own `~/.config` is not changed. KWin needs three globals from its host,
-which waytty provides: `wp_single_pixel_buffer_manager_v1`, keyboard shortcuts
-inhibit (always granted) and `xdg_toplevel_icon`.
+which over SSH is usually missing or shared with the machine's own session
+(whose `plasma-workspace.target` is already running if you're logged in
+locally). waytty starts it with `[General][$i] systemdBoot=false` instead, so
+every Plasma process is waytty's descendant, with or without `--isolate`. The
+setting comes from a private `startkderc` in `~/.local/state/waytty/kde-xdg/`,
+placed in front of `XDG_CONFIG_DIRS`, so your own `~/.config` is not changed;
+`[$i]` locks it so a `systemdBoot` in your own `startkderc` can't override it.
+KWin needs three globals from its host, which waytty provides:
+`wp_single_pixel_buffer_manager_v1`, keyboard shortcuts inhibit (always
+granted) and `xdg_toplevel_icon`.
+
+KWin 6.8 removed its software (QPainter) renderer. Nested, it now composites
+only with OpenGL, and only if the host offers `linux-dmabuf` naming a GPU
+render node; otherwise it quits ("The used windowing system requires
+compositing") and the screen stays black. So for `kde` waytty offers
+`linux-dmabuf` with linear buffers on the first `/dev/dri/renderD*` node you
+can open, and reads KWin's frames with the CPU. KWin 6.7 and older don't need
+this. Without a usable render node (a VM without a GPU, say), KWin 6.8+ can't
+run nested; the log says so.
 
 Plasma is heavy for this transport: KWin repaints the whole output on most
 updates, so expect 0.5–1 MB per frame on a 1264×680 output.
@@ -432,7 +477,8 @@ loopback, using the per-frame byte counts from `WAYTTY_LOG=debug`:
   responsive, but expect a low frame rate.
 * **No GPU.** Rendering is software-only (Pixman, `wl_shm`). No dmabuf or
   EGL, so GPU-accelerated clients fall back to software rendering, or fail if
-  they can't.
+  they can't. The exception is `--desktop kde`, where waytty offers linear
+  dmabufs for KWin 6.8+ (see [Desktops](#desktops)).
 * **Terminals.** Only terminals that support kitty graphics frame editing
   work, such as kitty. Others are refused with `--graphics auto`. The kitty
   keyboard protocol is used when available. Without it, waytty falls back to

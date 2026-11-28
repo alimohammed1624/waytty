@@ -36,8 +36,10 @@ use smithay::{
         single_pixel_buffer::SinglePixelBufferState,
         keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitState,
         xdg_toplevel_icon::XdgToplevelIconManager,
+        dmabuf::{DmabufFeedbackBuilder, DmabufGlobal, DmabufState},
     },
 };
+use smithay::backend::renderer::ImportDma;
 
 use crate::backend::TermBackend;
 use crate::guest::Core;
@@ -71,6 +73,8 @@ pub struct State {
     pub single_pixel_buffer_state: SinglePixelBufferState,
     pub keyboard_shortcuts_inhibit_state: KeyboardShortcutsInhibitState,
     pub xdg_toplevel_icon_manager: XdgToplevelIconManager,
+    pub dmabuf_state: DmabufState,
+    pub dmabuf_global: Option<DmabufGlobal>,
 
     pub seat: Seat<State>,
     pub cursor_status: CursorImageStatus,
@@ -90,6 +94,9 @@ pub struct Options {
     pub xkb_options: Option<String>,
     pub repeat_delay: i32,
     pub repeat_rate: i32,
+    /// Offer linux-dmabuf (linear buffers, read back by the CPU) with this
+    /// DRM render node as the main device.
+    pub dmabuf_device: Option<libc::dev_t>,
 }
 
 impl State {
@@ -163,6 +170,19 @@ impl State {
         let mut space = Space::default();
         space.map_output(&output, (0, 0));
 
+        let renderer = PixmanRenderer::new()?;
+        let mut dmabuf_state = DmabufState::new();
+        let dmabuf_global = match opts.dmabuf_device {
+            Some(dev) => {
+                let feedback = DmabufFeedbackBuilder::new(dev, renderer.dmabuf_formats())
+                    .build()
+                    .map_err(|e| anyhow::anyhow!("dmabuf feedback: {e}"))?;
+                tracing::info!("offering linux-dmabuf (linear) with main device {dev:#x}");
+                Some(dmabuf_state.create_global_with_default_feedback::<Self>(&dh, &feedback))
+            }
+            None => None,
+        };
+
         let socket_name = init_wayland_listener(display, &loop_handle)?;
 
         Ok(State {
@@ -191,10 +211,12 @@ impl State {
             single_pixel_buffer_state,
             keyboard_shortcuts_inhibit_state,
             xdg_toplevel_icon_manager,
+            dmabuf_state,
+            dmabuf_global,
             seat,
             cursor_status: CursorImageStatus::default_named(),
             core: Core::new(term, loop_signal, opts.xkb_layout != "us"),
-            renderer: PixmanRenderer::new()?,
+            renderer,
             fb: None,
             damage_tracker: None,
             pending_feedback: None,
@@ -255,4 +277,22 @@ pub struct ClientState {
 impl ClientData for ClientState {
     fn initialized(&self, _client_id: ClientId) {}
     fn disconnected(&self, _client_id: ClientId, _reason: DisconnectReason) {}
+}
+
+/// The first DRM render node this user can open, as the `dev_t` that
+/// linux-dmabuf feedback names as the main device.
+pub fn find_render_node() -> Option<(std::path::PathBuf, libc::dev_t)> {
+    use std::os::unix::fs::MetadataExt;
+    let mut nodes: Vec<_> = std::fs::read_dir("/dev/dri")
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("renderD")))
+        .collect();
+    nodes.sort();
+    nodes.into_iter().find_map(|p| {
+        std::fs::OpenOptions::new().read(true).write(true).open(&p).ok()?;
+        let rdev = std::fs::metadata(&p).ok()?.rdev();
+        Some((p, rdev as libc::dev_t))
+    })
 }

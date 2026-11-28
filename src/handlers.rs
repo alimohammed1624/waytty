@@ -32,8 +32,9 @@ use smithay::{
     wayland::{
         buffer::BufferHandler,
         compositor::{
-            CompositorClientState, CompositorHandler, CompositorState, get_parent,
-            is_sync_subsurface, with_states,
+            BufferAssignment, CompositorClientState, CompositorHandler, CompositorState,
+            SurfaceAttributes, add_blocker, add_pre_commit_hook, get_parent, is_sync_subsurface,
+            with_states,
         },
         output::OutputHandler,
         pointer_constraints::{PointerConstraintsHandler, with_pointer_constraint},
@@ -53,7 +54,9 @@ use smithay::{
             XdgToplevelSurfaceData, decoration::XdgDecorationHandler,
         },
         shm::{ShmHandler, ShmState},
+        dmabuf::{DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier, get_dmabuf},
     },
+    backend::{allocator::dmabuf::Dmabuf, renderer::ImportDma},
 };
 
 use crate::state::{ClientState, State};
@@ -164,6 +167,35 @@ impl CompositorHandler for State {
         &client.get_data::<ClientState>().unwrap().compositor_state
     }
 
+    fn new_surface(&mut self, surface: &WlSurface) {
+        if self.dmabuf_global.is_none() {
+            return;
+        }
+        // Apply a commit only once the client's rendering into its dmabuf
+        // has finished (implicit sync), so the CPU never reads a half-drawn
+        // frame.
+        add_pre_commit_hook::<Self, _>(surface, |state, _dh, surface| {
+            let dmabuf = with_states(surface, |states| {
+                match states.cached_state.get::<SurfaceAttributes>().pending().buffer.as_ref() {
+                    Some(BufferAssignment::NewBuffer(buffer)) => get_dmabuf(buffer).cloned().ok(),
+                    _ => None,
+                }
+            });
+            let Some(dmabuf) = dmabuf else { return };
+            let Some(client) = surface.client() else { return };
+            if let Ok((blocker, source)) = dmabuf.generate_blocker(smithay::reexports::calloop::Interest::READ) {
+                let inserted = state.loop_handle.insert_source(source, move |_, _, state| {
+                    let dh = state.display_handle.clone();
+                    state.client_compositor_state(&client).blocker_cleared(state, &dh);
+                    Ok(())
+                });
+                if inserted.is_ok() {
+                    add_blocker(surface, blocker);
+                }
+            }
+        });
+    }
+
     fn commit(&mut self, surface: &WlSurface) {
         on_commit_buffer_handler::<Self>(surface);
         self.core.term.needs_redraw = true;
@@ -225,8 +257,28 @@ impl ShmHandler for State {
     }
 }
 
+impl DmabufHandler for State {
+    fn dmabuf_state(&mut self) -> &mut DmabufState {
+        &mut self.dmabuf_state
+    }
+
+    fn dmabuf_imported(&mut self, _global: &DmabufGlobal, dmabuf: Dmabuf, notifier: ImportNotifier) {
+        // Map it now so an unusable buffer fails at creation, not at render.
+        match self.renderer.import_dmabuf(&dmabuf, None) {
+            Ok(_) => {
+                let _ = notifier.successful::<State>();
+            }
+            Err(e) => {
+                tracing::warn!("dmabuf import failed: {e}");
+                notifier.failed();
+            }
+        }
+    }
+}
+
 delegate_compositor!(State);
 delegate_shm!(State);
+smithay::delegate_dmabuf!(State);
 
 // --- wl_seat ------------------------------------------------------------------
 

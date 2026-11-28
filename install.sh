@@ -4,7 +4,7 @@
 #   curl -fsSL https://raw.githubusercontent.com/alimohammed1624/waytty/main/install.sh | sh
 #
 # Installs the waytty binary onto your PATH and, if no supported desktop is
-# installed, labwc and foot for it to run. Afterwards, `waytty` starts a
+# installed, labwc, foot and swaybg for it to run. Afterwards, `waytty` starts a
 # desktop. Uses sudo (asking first) when not run as root; without root it
 # installs to ~/.local/bin and skips the desktop.
 #
@@ -12,9 +12,11 @@
 #   WAYTTY_VERSION      release tag to install, e.g. v0.1.1 (default: latest)
 #   WAYTTY_INSTALL_DIR  where to put the binary (default: /usr/local/bin with
 #                       root or sudo, else ~/.local/bin)
-#   WAYTTY_DESKTOP      labwc, sway, kde, gnome, weston or none (default: an
-#                       installed one, else labwc, or weston where labwc
-#                       isn't packaged)
+#   WAYTTY_DESKTOP      labwc, sway, kde, gnome, weston or none: install it
+#                       if needed and make it what plain `waytty` runs
+#                       (default: install labwc, or weston where labwc isn't
+#                       packaged, only if no desktop is installed; waytty then
+#                       picks your own desktop by itself)
 #   WAYTTY_NO_SUDO=1    never use sudo
 set -eu
 
@@ -91,8 +93,8 @@ desktop_installed() {
 # comes with every desktop).
 desktop_packages() {
     case $pm:$1 in
-        *:labwc) echo labwc foot ;;
-        *:sway) echo sway foot ;;
+        *:labwc) echo labwc foot swaybg ;;
+        *:sway) echo sway foot swaybg ;;
         *:weston) echo weston ;;
         apt:kde) echo plasma-workspace kwin-wayland dbus foot ;;
         dnf:kde) echo plasma-workspace kwin dbus-daemon foot ;;
@@ -212,6 +214,7 @@ main() {
         pkgs=$(desktop_packages "$desktop")
     fi
 
+    installed_desktop=no
     is_root=no
     [ "$(id -u)" = 0 ] && is_root=yes
     sudo_state=unknown
@@ -250,8 +253,10 @@ main() {
     # The desktop.
     if [ "$desktop" = none ]; then
         :
-    elif [ -z "$pkgs" ]; then
+    elif [ -z "$pkgs" ] && [ -n "${WAYTTY_DESKTOP:-}" ]; then
         say "Desktop: $desktop (already installed)"
+    elif [ -z "$pkgs" ]; then
+        say "Desktop: waytty picks yours when it starts (a desktop is already installed)"
     elif [ -z "$pm" ]; then
         say "No supported package manager found, so no desktop was installed; install $(desktop_programs "$desktop") yourself."
         desktop=none
@@ -273,6 +278,7 @@ main() {
             # shellcheck disable=SC2086 # $pkgs is a list of package names
             if install_packages $pkgs >"$tmp/pkg.log" 2>&1 && desktop_installed "$d"; then
                 desktop=$d
+                installed_desktop=yes
                 break
             fi
             [ "$d" != labwc ] || [ "$candidates" = labwc ] || say "Could not install labwc here; trying weston instead."
@@ -284,9 +290,22 @@ main() {
             say "Desktop: $desktop installed"
         fi
     fi
+    # Pin the desktop only when it was asked for or installed here. Otherwise
+    # waytty picks the user's own desktop when it starts (see the README).
+    pin_why=""
     if [ "$desktop" != none ]; then
+        if [ -n "${WAYTTY_DESKTOP:-}" ]; then
+            pin_why="WAYTTY_DESKTOP=$desktop was given"
+        elif [ "$installed_desktop" = yes ]; then
+            pin_why="no desktop was installed, so the installer installed $desktop"
+        fi
+    fi
+    if [ -n "$pin_why" ]; then
         conf=${XDG_CONFIG_HOME:-$HOME/.config}/waytty
-        mkdir -p "$conf" && echo "$desktop" >"$conf/desktop"
+        mkdir -p "$conf" && printf '%s\n' \
+            "# Desktop that plain \`waytty\` runs. Written by the waytty installer because" \
+            "# $pin_why. Delete this file to let waytty pick your own desktop." \
+            "desktop=$desktop" >"$conf/desktop"
     fi
 
     # PATH.

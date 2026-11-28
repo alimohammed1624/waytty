@@ -51,37 +51,26 @@ impl Desktop {
     }
 
     /// The first of the preset's programs that isn't in PATH, if any.
-    fn missing_program(self) -> Option<&'static str> {
+    pub fn missing_program(self) -> Option<&'static str> {
         self.programs().iter().copied().find(|p| find_in_path(OsStr::new(p)).is_none())
     }
 }
 
-/// The desktop to run when neither `--desktop` nor a command is given: the
-/// one the installer recorded in `${XDG_CONFIG_HOME:-~/.config}/waytty/desktop`
-/// if it is installed, else the first installed of labwc, sway, kde, gnome,
-/// weston.
-pub fn default_desktop() -> anyhow::Result<Desktop> {
-    let chosen = config_dir()
-        .and_then(|d| std::fs::read_to_string(d.join("desktop")).ok())
-        .and_then(|s| Desktop::from_str(s.trim(), true).ok());
-    chosen
-        .into_iter()
-        .chain(Desktop::value_variants().iter().copied())
-        .find(|d| d.missing_program().is_none())
-        .context(
-            "no desktop installed (labwc, sway, kde, gnome or weston); install one, e.g. by \
-             rerunning: curl -fsSL https://raw.githubusercontent.com/alimohammed1624/waytty/main/install.sh | sh",
-        )
+/// `${XDG_CONFIG_HOME:-~/.config}`.
+fn config_home() -> Option<PathBuf> {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| Path::new(v).is_absolute())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
 }
 
 /// `${XDG_CONFIG_HOME:-~/.config}/waytty`.
-fn config_dir() -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|v| Path::new(v).is_absolute())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
-    Some(base.join("waytty"))
+pub fn config_dir() -> Option<PathBuf> {
+    Some(config_home()?.join("waytty"))
 }
+
+/// The private startkderc for `--desktop kde`.
+pub const KDE_STARTKDERC: &str = "[General][$i]\nsystemdBoot=false\n";
 
 /// What to run, and the extra environment for it.
 pub struct Launch {
@@ -114,36 +103,10 @@ pub fn private_dir(dir: &Path) -> anyhow::Result<()> {
 }
 
 /// The command and environment for `--desktop` / `COMMAND`, plus isolation.
-pub fn launch(desktop: Option<Desktop>, command: &[OsString], isolate: bool) -> anyhow::Result<Launch> {
+/// Also returns notes for the log (the log isn't open yet).
+pub fn launch(desktop: Option<Desktop>, command: &[OsString], isolate: bool) -> anyhow::Result<(Launch, Vec<String>)> {
     let mut env: Vec<(OsString, OsString)> = Vec::new();
-    let argv: Vec<OsString> = match desktop {
-        None => command.to_vec(),
-        Some(Desktop::Gnome) => crate::gnome::argv(),
-        Some(Desktop::Labwc) => vec!["labwc".into()],
-        Some(Desktop::Sway) => vec!["sway".into()],
-        // Weston picks its Wayland backend by itself when nested.
-        Some(Desktop::Weston) => vec!["weston".into(), "--use-pixman".into()],
-        Some(Desktop::Kde) => {
-            // Plasma's default boot hands the session to the systemd user
-            // manager, which is shared with the real machine's session and
-            // usually absent over SSH. `systemdBoot=false` makes
-            // startplasma run everything as its own children instead. The
-            // setting comes from a private config dir in front of
-            // XDG_CONFIG_DIRS, so the user's ~/.config is not touched.
-            let dir = state_dir()?.join("kde-xdg");
-            private_dir(&dir)?;
-            std::fs::write(dir.join("startkderc"), "[General]\nsystemdBoot=false\n")
-                .context("writing startkderc")?;
-            let mut dirs = dir.into_os_string();
-            dirs.push(":");
-            dirs.push(std::env::var_os("XDG_CONFIG_DIRS").unwrap_or_else(|| "/etc/xdg".into()));
-            env.push(("XDG_CONFIG_DIRS".into(), dirs));
-            vec!["dbus-run-session".into(), "--".into(), "startplasma-wayland".into()]
-        }
-    };
-    if argv.is_empty() {
-        bail!("no command given (use --desktop or `waytty -- COMMAND`)");
-    }
+    let mut notes = Vec::new();
     if let Some(d) = desktop {
         // Friendly error before the terminal is touched.
         if let Some(prog) = d.missing_program() {
@@ -153,8 +116,9 @@ pub fn launch(desktop: Option<Desktop>, command: &[OsString], isolate: bool) -> 
     if isolate {
         let name = match desktop {
             Some(d) => d.name().to_string(),
-            None => Path::new(&argv[0])
-                .file_name()
+            None => command
+                .first()
+                .and_then(|c| Path::new(c).file_name())
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "default".into()),
         };
@@ -170,7 +134,58 @@ pub fn launch(desktop: Option<Desktop>, command: &[OsString], isolate: bool) -> 
             env.push((var.into(), d.into_os_string()));
         }
     }
-    Ok(Launch { argv, env })
+    // The XDG_CONFIG_HOME the child will see.
+    let child_config_home = env
+        .iter()
+        .find(|(k, _)| k == "XDG_CONFIG_HOME")
+        .map(|(_, v)| PathBuf::from(v))
+        .or_else(config_home);
+    // A WM preset without a config of the user's own gets waytty's default.
+    let mut wm_args = |d: Desktop| -> anyhow::Result<Vec<OsString>> {
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+        match &child_config_home {
+            Some(c) if crate::wmdefault::has_user_config(d, c, &home) => {
+                notes.push(format!("{}: using your own config", d.name()));
+                Ok(Vec::new())
+            }
+            _ => {
+                let (args, note) = crate::wmdefault::prepare(d)?;
+                notes.push(note);
+                Ok(args)
+            }
+        }
+    };
+    let argv: Vec<OsString> = match desktop {
+        None => command.to_vec(),
+        Some(Desktop::Gnome) => crate::gnome::argv(),
+        Some(d @ Desktop::Labwc) => [vec!["labwc".into()], wm_args(d)?].concat(),
+        Some(d @ Desktop::Sway) => [vec!["sway".into()], wm_args(d)?].concat(),
+        // Weston picks its Wayland backend by itself when nested.
+        Some(d @ Desktop::Weston) => [vec!["weston".into(), "--use-pixman".into()], wm_args(d)?].concat(),
+        Some(Desktop::Kde) => {
+            // Plasma's default boot hands the session to the systemd user
+            // manager, which is shared with the real machine's session (its
+            // plasma-workspace.target is already running when the user is
+            // logged in locally) and unreachable from the private bus.
+            // `systemdBoot=false` makes startplasma run everything as its own
+            // children instead. The setting comes from a private config dir
+            // in front of XDG_CONFIG_DIRS, so the user's ~/.config is not
+            // touched; `[$i]` makes the group immutable so a systemdBoot in
+            // the user's own startkderc can't override it.
+            let dir = state_dir()?.join("kde-xdg");
+            private_dir(&dir)?;
+            std::fs::write(dir.join("startkderc"), KDE_STARTKDERC).context("writing startkderc")?;
+            let mut dirs = dir.into_os_string();
+            dirs.push(":");
+            dirs.push(std::env::var_os("XDG_CONFIG_DIRS").unwrap_or_else(|| "/etc/xdg".into()));
+            env.push(("XDG_CONFIG_DIRS".into(), dirs));
+            vec!["dbus-run-session".into(), "--".into(), "startplasma-wayland".into()]
+        }
+    };
+    if argv.is_empty() {
+        bail!("no command given (use --desktop or `waytty -- COMMAND`)");
+    }
+    Ok((Launch { argv, env }, notes))
 }
 
 impl Launch {
@@ -200,7 +215,7 @@ impl Launch {
     }
 }
 
-fn find_in_path(prog: &OsStr) -> Option<PathBuf> {
+pub fn find_in_path(prog: &OsStr) -> Option<PathBuf> {
     if prog.as_encoded_bytes().contains(&b'/') {
         return Path::new(prog).is_file().then(|| PathBuf::from(prog));
     }
