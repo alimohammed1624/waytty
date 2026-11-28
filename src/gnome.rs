@@ -111,6 +111,11 @@ pub fn argv() -> Vec<OsString> {
 /// locked (see `LOCKED`). When isolated, it also has defaults the user may
 /// change (keymap, animations, no welcome dialog); without isolation the
 /// user's own settings apply instead.
+///
+/// Isolated, the overview's search runs no external search providers: they
+/// are apps started for each search, with the real `$HOME`, and Seahorse's
+/// runs gpg, which creates `~/.gnupg`. Nautilus's would start Tracker's
+/// indexer, which is also told to index nothing.
 fn dconf_keyfile(opts: &Options) -> String {
     // XKB names are plain identifiers; keep anything else out of the keyfile.
     let clean = |s: &str| s.chars().filter(|c| c.is_ascii_alphanumeric() || "_-:()".contains(*c)).collect::<String>();
@@ -161,6 +166,13 @@ enable-animations=false
 
 [org/gnome/shell]
 welcome-dialog-last-shown-version='999'
+
+[org/gnome/desktop/search-providers]
+disable-external=true
+
+[org/freedesktop/tracker/miner/files]
+index-recursive-directories=@as []
+index-single-directories=@as []
 "
     )
 }
@@ -959,6 +971,8 @@ mod tests {
         let k = dconf_keyfile(&opts);
         assert!(k.contains("sources=[('xkb', 'de+nodeadkeys')]"));
         assert!(k.contains("xkb-options=@as ['caps:escape']"));
+        assert!(k.contains("[org/gnome/desktop/search-providers]\ndisable-external=true\n"));
+        assert!(k.contains("index-recursive-directories=@as []"));
         let mut opts = Options { xkb_layout: "us'] evil".into(), xkb_variant: String::new(), xkb_options: None, max_fps: 30, isolate: true };
         let k = dconf_keyfile(&opts);
         assert!(k.contains("sources=[('xkb', 'usevil')]"));
@@ -967,7 +981,7 @@ mod tests {
         opts.isolate = false;
         let k = dconf_keyfile(&opts);
         assert!(k.contains("disable-lock-screen=true"));
-        assert!(!k.contains("input-sources") && !k.contains("enable-animations"));
+        assert!(!k.contains("input-sources") && !k.contains("enable-animations") && !k.contains("search-providers"));
         assert!(k.contains("lock-enabled=false"));
     }
 }

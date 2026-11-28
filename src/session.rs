@@ -76,6 +76,15 @@ pub const KDE_STARTKDERC: &str = "[General][$i]\nsystemdBoot=false\n";
 /// the whole home directory again for the nested session.
 pub const KDE_BALOOFILERC: &str = "[Basic Settings]\nIndexing-Enabled=false\n";
 
+/// A default for the isolated Plasma: no KWallet. Its first use opens a
+/// dialog asking for a new wallet password; secrets stay with the apps.
+pub const KDE_ISOLATED_KWALLETRC: &str = "[Wallet]\nEnabled=false\n";
+
+/// Hides Tracker's file indexer (`/etc/xdg/autostart/localsearch-3.desktop`,
+/// shown in KDE too) in the isolated Plasma: it would crawl the real home
+/// directory, like Baloo.
+pub const KDE_LOCALSEARCH_HIDDEN: &str = "[Desktop Entry]\nType=Application\nName=LocalSearch\nHidden=true\n";
+
 /// Hides Plasma's polkit agent (`/etc/xdg/autostart`) in the nested
 /// session. Its password dialog would act on the real machine: polkit asks
 /// the agent of the nested session's logind session, which over SSH is the
@@ -343,7 +352,18 @@ pub fn launch(desktop: Option<Desktop>, command: &[OsString], isolate: bool) -> 
             private_dir(&dir.join("autostart"))?;
             std::fs::write(dir.join("autostart/polkit-kde-authentication-agent-1.desktop"), KDE_POLKIT_AGENT_HIDDEN)
                 .context("writing the autostart override")?;
-            let mut dirs = dir.into_os_string();
+            let mut dirs = OsString::new();
+            if isolate {
+                // In front of kde-xdg: defaults for the isolated session only.
+                let iso = state_dir()?.join("kde-xdg-isolate");
+                private_dir(&iso.join("autostart"))?;
+                std::fs::write(iso.join("kwalletrc"), KDE_ISOLATED_KWALLETRC).context("writing kwalletrc")?;
+                std::fs::write(iso.join("autostart/localsearch-3.desktop"), KDE_LOCALSEARCH_HIDDEN)
+                    .context("writing the autostart override")?;
+                dirs.push(iso);
+                dirs.push(":");
+            }
+            dirs.push(dir);
             dirs.push(":");
             dirs.push(std::env::var_os("XDG_CONFIG_DIRS").unwrap_or_else(|| "/etc/xdg".into()));
             env.push(("XDG_CONFIG_DIRS".into(), dirs));

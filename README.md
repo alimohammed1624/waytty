@@ -373,6 +373,17 @@ Isolated, the nested session gets:
   files in your real `~/Desktop`. Documents, Downloads, Music, Pictures and
   Videos stay your real ones (from your `user-dirs.dirs`, else the
   defaults). The `XDG_*_DIR` variables are set to match.
+* No background work on your real files, where it is cheap to turn off.
+  GNOME's overview search runs no external search providers (they are apps
+  started for each search; Seahorse's runs gpg, which creates `~/.gnupg`), so
+  it finds apps and settings only, and Tracker's indexer is set to index
+  nothing. Plasma doesn't start Tracker's indexer (`localsearch`), Baloo
+  doesn't index (see [Desktops](#desktops)) and KWallet is off, so nothing
+  asks for a new wallet password. Services such as Evolution Data Server,
+  GNOME Online Accounts and GNOME Keyring still start, with the private XDG
+  dirs. These are defaults in waytty's dconf database and in
+  `~/.local/state/waytty/kde-xdg-isolate/`; change them inside the nested
+  session if you want them.
 
 Not isolated:
 
