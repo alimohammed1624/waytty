@@ -267,7 +267,8 @@ as a viewer, much like gnome-remote-desktop does:
    WirePlumber and `gnome-shell --headless --wayland --no-x11`, with its own
    `XDG_RUNTIME_DIR` (`$XDG_RUNTIME_DIR/waytty-gnome-<pid>/`). No
    gnome-session is involved. The private bus address comes back to waytty
-   on a pipe; waytty never touches your own session bus.
+   on a pipe. waytty uses your own session bus only to put the session in
+   a scope of your systemd user manager (see [Stopping](#stopping)).
 2. waytty creates an `org.gnome.Mutter.RemoteDesktop` session with a linked
    ScreenCast `RecordVirtual` stream: a virtual monitor the size of the
    terminal. Frames arrive over PipeWire as shared-memory BGRx buffers (no
@@ -393,6 +394,10 @@ Not isolated:
   your shell writes its history (`~/.zsh_history`, `~/.bash_history`) and
   uses `~/.ssh` and `~/.gnupg` as usual, and apps that hard-code paths under
   `~` instead of using the XDG dirs can still write there.
+* **One scope in your systemd user manager.** waytty itself (not the
+  nested session) asks your user manager for a transient scope holding the
+  session, so it can stop every process on exit (see [Stopping](#stopping)).
+  The session itself can't reach the user manager.
 * **The system bus and the machine.** NetworkManager, UPower, udisks and
   polkit are the machine's own. **Plasma's Sleep, Restart and Shut Down act
   on the real machine.**
@@ -424,15 +429,41 @@ source never update themselves.
 
 ### Stopping
 
-On exit, waytty stops the child's whole session, not only the direct child:
-the child runs in its own process group, and waytty is a child subreaper, so
-daemons that detach (D-Bus-activated services, portals, `kded`, ...) are still
-found, as is anything carrying the `WAYTTY_SESSION` variable waytty sets for
-the child. They get SIGTERM, then SIGKILL after 3 seconds. A Plasma session
-leaves about 40 such processes; none survive. The child's process group is
-signalled even if `/proc` can't be read (out of file descriptors, say). A
-panic runs the same teardown before waytty exits, then removes the private
-runtime dirs waytty made.
+On exit, waytty stops the child's whole session, not only the direct child.
+The child starts in a cgroup of its own, before it runs anything: a
+transient scope of your systemd user manager (`waytty-<pid>-<n>.scope`, as
+`systemd-run --user --scope` makes), or, without a reachable user manager, a
+new cgroup under waytty's own if that one is delegated to you (marked with
+systemd's `user.delegate`). Every process
+the session starts lands there, including daemons that detach (`setsid`,
+double forks, D-Bus-activated services, portals, `kded`). On exit they get
+SIGTERM, then SIGKILL through `cgroup.kill` after 3 seconds; the cgroup's
+files are opened at startup, so this works even when waytty is out of file
+descriptors or panicking. A Plasma session leaves about 40 such processes;
+none survive.
+
+To create the scope, waytty itself calls the user manager over the session
+bus in its own environment (`DBUS_SESSION_BUS_ADDRESS`, else
+`$XDG_RUNTIME_DIR/bus`). That is the only thing it asks of your real
+session: an isolated session never gets that bus address (with
+`--no-isolate` it shares your bus anyway), and the scope only holds the
+session's processes (systemd removes it when they are gone).
+
+Without a cgroup (no systemd user manager, as over SSH without
+`pam_systemd`), waytty falls back to finding the session through `/proc`:
+the child runs in its own process group, waytty is a child subreaper, so
+detached daemons stay its descendants, and anything carrying the
+`WAYTTY_SESSION` variable waytty sets for the child counts too. The process
+group is signalled even if `/proc` can't be read, and a scan that fails or
+is cut short counts as "unknown", never as "nothing left". Only this
+fallback can miss a daemon: one that left both the process group and
+waytty's process tree while `/proc` can't be read.
+
+A panic runs the same teardown before waytty exits, then removes the private
+runtime dirs waytty made. A runtime dir is only removed while it is still
+the one waytty created. The private `XDG_RUNTIME_DIR` waytty makes when none
+is set, if it holds the session's own runtime dir, loses only what waytty put
+there and is then removed only if empty.
 
 ### Keybindings
 

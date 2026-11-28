@@ -174,7 +174,13 @@ fn reap_children(core: &mut Core) {
 /// output, signals, frame pacing. Starts `child` once the loop is set up and
 /// stops its whole session at the end. The terminal is restored before
 /// returning.
-pub fn run<G: Guest>(mut event_loop: EventLoop<'static, G>, g: &mut G, signals: Signals, mut child: Command) -> anyhow::Result<i32> {
+pub fn run<G: Guest>(
+    mut event_loop: EventLoop<'static, G>,
+    g: &mut G,
+    signals: Signals,
+    mut child: Command,
+    gate: session::Gate,
+) -> anyhow::Result<i32> {
     let handle = event_loop.handle();
 
     // Terminal input.
@@ -238,13 +244,16 @@ pub fn run<G: Guest>(mut event_loop: EventLoop<'static, G>, g: &mut G, signals: 
         .map_err(|e| anyhow::anyhow!("insert signal source: {e}"))?;
 
     // Child.
-    let name = child.get_program().to_string_lossy().into_owned();
-    session::init_debug();
-    let proc = child.spawn().with_context(|| format!("failed to start {name}"))?;
+    session::init_teardown();
+    let proc = child.spawn().with_context(|| format!("failed to start {}", gate.name))?;
+    drop(child);
     let pgid = proc.id() as i32;
     g.core().child_pid = Some(pgid);
     tty::CHILD_PGID.store(pgid, Ordering::Relaxed);
-    tracing::info!(pid = pgid, "spawned {name}");
+    // The child waits at the gate until it is in its cgroup.
+    session::contain(pgid, &gate.name);
+    tracing::info!(pid = pgid, "spawned {}", gate.name);
+    gate.open();
     crate::profile::mark("child_spawned");
     g.started();
 

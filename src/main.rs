@@ -400,9 +400,9 @@ fn run(cli: Cli, update_note: Option<String>, cleanup: &mut Cleanup) -> anyhow::
     let setup = term.tty.setup_modes(kitty_kbd, term.image_id);
     term.writer.push(setup);
 
-    let mut child = launch.command(&child_log)?;
+    let (mut child, gate) = launch.command(&child_log)?;
     if desktop == Some(Desktop::Gnome) {
-        return gnome::run(term, signals, child, &gnome_opts);
+        return gnome::run(term, signals, child, gate, &gnome_opts);
     }
 
     let event_loop: EventLoop<'static, State> = EventLoop::try_new()?;
@@ -449,7 +449,7 @@ fn run(cli: Cli, update_note: Option<String>, cleanup: &mut Cleanup) -> anyhow::
             }
         }
     }
-    guest::run(event_loop, &mut state, signals, child)
+    guest::run(event_loop, &mut state, signals, child, gate)
 }
 
 #[cfg(test)]

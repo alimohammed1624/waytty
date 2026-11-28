@@ -884,7 +884,13 @@ impl Guest for Gnome {
 }
 
 /// Run GNOME behind the terminal until it exits or the user quits.
-pub fn run(term: TermBackend, signals: Signals, mut child: Command, opts: &Options) -> anyhow::Result<i32> {
+pub fn run(
+    term: TermBackend,
+    signals: Signals,
+    mut child: Command,
+    gate: session::Gate,
+    opts: &Options,
+) -> anyhow::Result<i32> {
     pw::init();
     let event_loop: EventLoop<'static, Gnome> = EventLoop::try_new()?;
 
@@ -952,7 +958,7 @@ pub fn run(term: TermBackend, signals: Signals, mut child: Command, opts: &Optio
         pointer_moved_out: false,
         call_failed: false,
     };
-    guest::run(event_loop, &mut g, signals, child)
+    guest::run(event_loop, &mut g, signals, child, gate)
 }
 
 #[cfg(test)]

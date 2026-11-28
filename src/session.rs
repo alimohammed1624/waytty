@@ -7,6 +7,7 @@ use std::fs::{DirBuilder, File, OpenOptions};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -635,24 +636,60 @@ fn unmount_fuse_under(dir: &Path) {
     }
 }
 
+/// The child starts as `/bin/sh` running this: it waits for a line on stdin
+/// (the gate pipe), then becomes the real command with stdin from
+/// /dev/null, keeping its pid. If waytty is gone before it opens the gate
+/// (EOF), it exits.
+const GATE_SCRIPT: &str = "IFS= read -r _ || exit 1; exec \"$@\" </dev/null";
+
+/// Holds the spawned child before it runs anything, so it can be put in its
+/// own cgroup first (see `contain`): no process of the session ever starts
+/// outside it.
+pub struct Gate {
+    fd: OwnedFd,
+    /// The real command's name, for messages.
+    pub name: String,
+}
+
+impl Gate {
+    /// Let the child exec the real command.
+    pub fn open(self) {
+        let n = unsafe { libc::write(self.fd.as_raw_fd(), b"\n".as_ptr().cast(), 1) };
+        if n != 1 {
+            tracing::warn!("starting {}: {}", self.name, std::io::Error::last_os_error());
+        }
+    }
+}
+
 impl Launch {
     /// The child command: its own session and process group (so it never
     /// touches our terminal and is stopped as a whole), output to `log`, and
-    /// no blocked signals.
-    pub fn command(&self, log: &File) -> anyhow::Result<std::process::Command> {
+    /// no blocked signals. It waits at the returned `Gate` before running
+    /// the real command.
+    pub fn command(&self, log: &File) -> anyhow::Result<(std::process::Command, Gate)> {
         use std::os::unix::process::CommandExt;
-        let mut cmd = std::process::Command::new(&self.argv[0]);
+        // The gate's shell would only report this in the log.
+        if find_in_path(&self.argv[0]).is_none() {
+            bail!("`{}` not found (not in PATH, or not executable)", self.argv[0].to_string_lossy());
+        }
+        let mut fds = [0; 2];
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+            return Err(std::io::Error::last_os_error()).context("creating a pipe");
+        }
+        let (gate_read, gate_write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+        let mut cmd = std::process::Command::new("/bin/sh");
         if self.isolate {
             for var in ISOLATED_UNSET {
                 cmd.env_remove(var);
             }
         }
-        cmd.args(&self.argv[1..])
+        cmd.args([OsStr::new("-c"), OsStr::new(GATE_SCRIPT), OsStr::new("waytty")])
+            .args(&self.argv)
             .envs(self.env.iter().map(|(k, v)| (k, v)))
             .env(SESSION_TAG_VAR, session_tag())
             .env_remove("WAYLAND_SOCKET")
             .env_remove("DISPLAY")
-            .stdin(std::process::Stdio::null())
+            .stdin(gate_read)
             .stdout(log.try_clone()?)
             .stderr(log.try_clone()?);
         unsafe {
@@ -664,7 +701,8 @@ impl Launch {
                 Ok(())
             });
         }
-        Ok(cmd)
+        let name = Path::new(&self.argv[0]).file_name().unwrap_or(self.argv[0].as_os_str()).to_string_lossy().into_owned();
+        Ok((cmd, Gate { fd: gate_write, name }))
     }
 }
 
@@ -749,6 +787,243 @@ pub fn session_tag() -> &'static str {
     })
 }
 
+/// The session's cgroup files, opened once it is contained (-1: none).
+/// Teardown writes `cgroup.kill` and reads `cgroup.procs` and
+/// `cgroup.events` through these, so it needs no new file descriptors and
+/// no allocation, and finds every process of the session whatever /proc
+/// says.
+static CG_KILL: AtomicI32 = AtomicI32::new(-1);
+static CG_PROCS: AtomicI32 = AtomicI32::new(-1);
+static CG_EVENTS: AtomicI32 = AtomicI32::new(-1);
+/// A cgroup waytty made itself (in a delegated subtree), removed once empty.
+static CG_OWN_DIR: OnceLock<std::ffi::CString> = OnceLock::new();
+
+/// Put the child (`pid`, still waiting at its `Gate`) in a cgroup of its
+/// own, so teardown can stop every process of the session with
+/// `cgroup.kill`, including daemons that left its process group and process
+/// tree. In order of preference:
+///
+/// 1. A transient scope of the systemd user manager (`waytty-<pid>-<n>.scope`,
+///    what `systemd-run --user --scope` makes). waytty talks to the manager
+///    on its own session bus (the one in its own environment); the child
+///    never gets that bus. The scope is removed by systemd once empty.
+/// 2. A new cgroup in a delegated subtree waytty runs in (a cgroup with
+///    systemd's `user.delegate` mark), removed again after teardown.
+/// 3. Neither: teardown falls back to the process group and /proc.
+pub fn contain(pid: i32, name: &str) {
+    #[cfg(debug_assertions)]
+    if DEBUG_NO_CGROUP.load(Ordering::Relaxed) {
+        tracing::warn!("WAYTTY_DEBUG_NO_CGROUP=1: no cgroup for the session");
+        return;
+    }
+    let Some(mount) = cgroup2_mount() else {
+        tracing::warn!("no cgroup v2 mount; stopping the session through its process group and /proc");
+        return;
+    };
+    let scope = systemd_scope(pid, name, &mount);
+    let (how, dir) = match scope {
+        Ok(d) => ("systemd user scope", d),
+        Err(scope_err) => match delegated_cgroup(pid, &mount) {
+            Ok(d) => ("delegated cgroup", d),
+            Err(e) => {
+                tracing::warn!(
+                    "no cgroup for the session (user scope: {scope_err:#}; delegated cgroup: {e:#}); \
+                     stopping it through its process group and /proc"
+                );
+                return;
+            }
+        },
+    };
+    match open_cgroup(&dir) {
+        Ok(()) => tracing::info!("session in {how} {}", dir.display()),
+        Err(e) => tracing::warn!("session in {how} {}, but {e:#}; stopping it through its process group and /proc", dir.display()),
+    }
+}
+
+/// Where cgroup v2 is mounted (normally /sys/fs/cgroup).
+fn cgroup2_mount() -> Option<PathBuf> {
+    let info = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
+    info.lines().find_map(|l| {
+        let (pre, post) = l.split_once(" - ")?;
+        let mp = pre.split(' ').nth(4)?;
+        (post.split(' ').next()? == "cgroup2").then(|| PathBuf::from(mp.replace("\\040", " ")))
+    })
+}
+
+/// `pid`'s cgroup v2 path (`/user.slice/...`).
+fn cgroup_of(pid: &str) -> Option<String> {
+    let s = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
+    s.lines().find_map(|l| l.strip_prefix("0::")).map(str::to_string)
+}
+
+/// `s` escaped as a D-Bus address value.
+fn dbus_escape(s: &[u8]) -> String {
+    let mut out = String::new();
+    for &b in s {
+        if b.is_ascii_alphanumeric() || b"-_/.\\".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02x}"));
+        }
+    }
+    out
+}
+
+/// Ask the systemd user manager for a transient scope holding `pid`; returns
+/// the scope's cgroup dir once `pid` is in it.
+fn systemd_scope(pid: i32, name: &str, mount: &Path) -> anyhow::Result<PathBuf> {
+    use zbus::zvariant::Value;
+    let addr = match std::env::var_os("DBUS_SESSION_BUS_ADDRESS").filter(|a| !a.is_empty()) {
+        Some(a) => a.into_string().map_err(|_| anyhow::anyhow!("DBUS_SESSION_BUS_ADDRESS is not UTF-8"))?,
+        None => {
+            let rt = std::env::var_os("XDG_RUNTIME_DIR").context("no session bus (DBUS_SESSION_BUS_ADDRESS and XDG_RUNTIME_DIR unset)")?;
+            let bus = Path::new(&rt).join("bus");
+            if !std::fs::symlink_metadata(&bus).is_ok_and(|m| std::os::unix::fs::FileTypeExt::is_socket(&m.file_type())) {
+                bail!("no session bus (DBUS_SESSION_BUS_ADDRESS unset, no {})", bus.display());
+            }
+            format!("unix:path={}", dbus_escape(bus.as_os_str().as_encoded_bytes()))
+        }
+    };
+    let conn = zbus::blocking::connection::Builder::address(addr.as_str())?
+        .method_timeout(Duration::from_secs(5))
+        .build()
+        .context("connecting to the session bus")?;
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let unit = format!("waytty-{}-{:x}.scope", std::process::id(), t.subsec_nanos() ^ (pid as u32));
+    let props: Vec<(&str, Value)> = vec![
+        ("Description", Value::from(format!("waytty session ({name})"))),
+        ("PIDs", Value::from(vec![pid as u32])),
+        ("CollectMode", Value::from("inactive-or-failed")),
+    ];
+    let aux: Vec<(&str, Vec<(&str, Value)>)> = Vec::new();
+    conn.call_method(
+        Some("org.freedesktop.systemd1"),
+        "/org/freedesktop/systemd1",
+        Some("org.freedesktop.systemd1.Manager"),
+        "StartTransientUnit",
+        &(unit.as_str(), "fail", props, aux),
+    )
+    .context("StartTransientUnit")?;
+    // The job runs asynchronously: wait until the child is in the scope.
+    let pid_s = pid.to_string();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(cg) = cgroup_of(&pid_s)
+            && cg.rsplit('/').next() == Some(unit.as_str())
+        {
+            return Ok(mount.join(cg.trim_start_matches('/')));
+        }
+        if Instant::now() > deadline {
+            bail!("{unit} was created, but the session didn't move into it");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Make a cgroup for the session under waytty's own, if that one is
+/// delegated (systemd's `Delegate=yes`), and move `pid` into it.
+fn delegated_cgroup(pid: i32, mount: &Path) -> anyhow::Result<PathBuf> {
+    let own = cgroup_of("self").context("reading /proc/self/cgroup")?;
+    let dir = mount.join(own.trim_start_matches('/'));
+    let c_dir = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes())?;
+    let delegated = [c"user.delegate", c"trusted.delegate"].iter().any(|attr| {
+        let mut v = [0u8; 8];
+        let n = unsafe { libc::getxattr(c_dir.as_ptr(), attr.as_ptr(), v.as_mut_ptr().cast(), v.len()) };
+        n == 1 && v[0] == b'1'
+    });
+    if !delegated {
+        bail!("{} is not delegated", dir.display());
+    }
+    let sub = dir.join(format!("waytty-session-{}", std::process::id()));
+    DirBuilder::new().mode(0o755).create(&sub).with_context(|| format!("creating {}", sub.display()))?;
+    if let Err(e) = std::fs::write(sub.join("cgroup.procs"), pid.to_string()) {
+        let _ = std::fs::remove_dir(&sub);
+        return Err(e).with_context(|| format!("moving the session into {}", sub.display()));
+    }
+    let _ = CG_OWN_DIR.set(std::ffi::CString::new(sub.as_os_str().as_encoded_bytes())?);
+    Ok(sub)
+}
+
+/// Open the cgroup files teardown uses (see `CG_KILL`).
+fn open_cgroup(dir: &Path) -> anyhow::Result<()> {
+    use std::os::fd::IntoRawFd;
+    let open = |name: &str, write: bool| {
+        OpenOptions::new()
+            .read(!write)
+            .write(write)
+            .custom_flags(libc::O_CLOEXEC)
+            .open(dir.join(name))
+            .with_context(|| format!("can't open its {name}"))
+    };
+    let (kill, procs, events) = (open("cgroup.kill", true)?, open("cgroup.procs", false)?, open("cgroup.events", false)?);
+    if cg_populated(events.as_raw_fd()).is_none() {
+        bail!("can't read its cgroup.events");
+    }
+    CG_PROCS.store(procs.into_raw_fd(), Ordering::Relaxed);
+    CG_EVENTS.store(events.into_raw_fd(), Ordering::Relaxed);
+    CG_KILL.store(kill.into_raw_fd(), Ordering::Relaxed);
+    Ok(())
+}
+
+fn cg_fd(fd: &AtomicI32) -> Option<i32> {
+    Some(fd.load(Ordering::Relaxed)).filter(|&fd| fd >= 0)
+}
+
+/// Whether the cgroup open as `events` (its `cgroup.events`) still has
+/// processes, in it or below. Allocation-free.
+fn cg_populated(events: i32) -> Option<bool> {
+    let mut buf = [0u8; 256];
+    let n = unsafe { libc::pread(events, buf.as_mut_ptr().cast(), buf.len(), 0) };
+    let buf = &buf[..usize::try_from(n).ok()?];
+    let key = b"populated ";
+    let at = buf.windows(key.len()).position(|w| w == key)? + key.len();
+    match buf.get(at)? {
+        b'0' => Some(false),
+        b'1' => Some(true),
+        _ => None,
+    }
+}
+
+/// Send `sig` (0: none) to every process listed in the `cgroup.procs` open
+/// as `procs`; returns how many there were. Allocation-free.
+fn cg_signal(procs: i32, sig: i32) -> Option<usize> {
+    if unsafe { libc::lseek(procs, 0, libc::SEEK_SET) } < 0 {
+        return None;
+    }
+    let me = std::process::id() as i64;
+    let mut count = 0;
+    let mut num: Option<i64> = None;
+    let mut handle = |pid: i64| {
+        if pid > 0 && pid != me && pid <= i32::MAX as i64 {
+            if sig != 0 {
+                unsafe { libc::kill(pid as i32, sig) };
+            }
+            count += 1;
+        }
+    };
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = unsafe { libc::read(procs, buf.as_mut_ptr().cast(), buf.len()) };
+        if n < 0 {
+            return None;
+        }
+        if n == 0 {
+            break;
+        }
+        for &b in &buf[..n as usize] {
+            if b.is_ascii_digit() {
+                num = Some(num.unwrap_or(0).saturating_mul(10).saturating_add((b - b'0') as i64));
+            } else if let Some(pid) = num.take() {
+                handle(pid);
+            }
+        }
+    }
+    if let Some(pid) = num {
+        handle(pid);
+    }
+    Some(count)
+}
+
 /// A process seen in /proc.
 #[derive(Clone, Copy)]
 struct Proc {
@@ -758,9 +1033,10 @@ struct Proc {
     member: bool,
 }
 
-/// At most this many processes are looked at (more than a desktop machine
-/// runs). A fixed buffer: teardown also runs from the panic hook, where it
-/// must not allocate.
+/// Room for this many processes in the table the scan resolves descendants
+/// in (more than a desktop machine runs). A fixed buffer: teardown also runs
+/// from the panic hook, where it must not allocate. Every process is still
+/// looked at; past this the scan reports itself incomplete.
 const MAX_PROCS: usize = 32768;
 
 static SCAN: Mutex<[Proc; MAX_PROCS]> = Mutex::new([Proc { pid: 0, ppid: 0, member: false }; MAX_PROCS]);
@@ -871,32 +1147,55 @@ fn parse_pid(name: &[u8]) -> Option<i32> {
 }
 
 /// Debug builds: `WAYTTY_DEBUG_SCAN_FAIL=1` makes every /proc scan fail, to
-/// test that teardown still stops the process group.
+/// test that teardown still stops the session; `WAYTTY_DEBUG_NO_CGROUP=1`
+/// leaves the session out of any cgroup, to test the fallback.
 #[cfg(debug_assertions)]
 static DEBUG_SCAN_FAIL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(debug_assertions)]
+static DEBUG_NO_CGROUP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Read the debug settings for teardown (debug builds only). Call before
-/// the child starts: the panic hook can't read the environment.
-pub fn init_debug() {
+/// /proc, opened once (-1: not open): the scan reuses it, so running out of
+/// file descriptors can't stop it from listing processes.
+static PROC_DIR: AtomicI32 = AtomicI32::new(-1);
+
+/// Prepare teardown: open /proc and read the debug settings (debug builds
+/// only). Call before the child starts: the panic hook can't read the
+/// environment.
+pub fn init_teardown() {
+    if PROC_DIR.load(Ordering::Relaxed) < 0 {
+        let fd = unsafe { libc::open(c"/proc".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
+        PROC_DIR.store(fd, Ordering::Relaxed);
+    }
     #[cfg(debug_assertions)]
-    if std::env::var_os("WAYTTY_DEBUG_SCAN_FAIL").is_some_and(|v| v == "1") {
-        DEBUG_SCAN_FAIL.store(true, std::sync::atomic::Ordering::Relaxed);
-        tracing::warn!("WAYTTY_DEBUG_SCAN_FAIL=1: every /proc scan fails");
+    {
+        if std::env::var_os("WAYTTY_DEBUG_SCAN_FAIL").is_some_and(|v| v == "1") {
+            DEBUG_SCAN_FAIL.store(true, Ordering::Relaxed);
+            tracing::warn!("WAYTTY_DEBUG_SCAN_FAIL=1: every /proc scan fails");
+        }
+        if std::env::var_os("WAYTTY_DEBUG_NO_CGROUP").is_some_and(|v| v == "1") {
+            DEBUG_NO_CGROUP.store(true, Ordering::Relaxed);
+        }
     }
 }
 
-/// Mark the session's live processes in `procs`; returns how many entries
-/// were filled in, or `None` if /proc couldn't be read (then nothing is
-/// known about the session, not even that it is empty). Members are the
-/// child's process group, processes carrying this run's session tag, and
-/// every descendant of those and of waytty (orphans reparent to waytty, the
-/// subreaper).
+/// Mark the session's live processes in `procs`. Returns how many entries
+/// were filled in and whether the scan is complete, or `None` if /proc
+/// couldn't be read (then nothing is known about the session, not even that
+/// it is empty). Members are the child's process group, processes carrying
+/// this run's session tag, and every descendant of those and of waytty
+/// (orphans reparent to waytty, the subreaper).
+///
+/// Every /proc entry is looked at. When `procs` is full, direct members
+/// (group, tag, waytty's children) found after that go to `overflow`
+/// instead, and the scan is incomplete: descendants of the processes left
+/// out can't be resolved. An incomplete scan is no proof the session is
+/// gone.
 ///
 /// Allocation-free: /proc is read with `getdents64` into a stack buffer,
 /// and each process's `stat` and `environ` into stack buffers.
-fn scan_session(pgid: i32, tag: Option<&str>, procs: &mut [Proc]) -> Option<usize> {
+fn scan_session(pgid: i32, tag: Option<&str>, procs: &mut [Proc], mut overflow: impl FnMut(i32)) -> Option<(usize, bool)> {
     #[cfg(debug_assertions)]
-    if DEBUG_SCAN_FAIL.load(std::sync::atomic::Ordering::Relaxed) {
+    if DEBUG_SCAN_FAIL.load(Ordering::Relaxed) {
         return None;
     }
     let me = std::process::id() as i32;
@@ -914,7 +1213,13 @@ fn scan_session(pgid: i32, tag: Option<&str>, procs: &mut [Proc]) -> Option<usiz
     };
     let needle = &needle[..needle_len];
 
-    let dir = unsafe { libc::open(c"/proc".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
+    // The /proc opened at startup, rewound; else a fresh one.
+    let pre = PROC_DIR.load(Ordering::Relaxed);
+    let dir = if pre >= 0 && unsafe { libc::lseek(pre, 0, libc::SEEK_SET) } == 0 {
+        pre
+    } else {
+        unsafe { libc::open(c"/proc".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) }
+    };
     if dir < 0 {
         return None;
     }
@@ -922,20 +1227,18 @@ fn scan_session(pgid: i32, tag: Option<&str>, procs: &mut [Proc]) -> Option<usiz
     const NAME: usize = 19;
     let mut buf = [0u8; 8192];
     let mut n = 0;
-    let mut ok = true;
-    'read: while n < procs.len() {
+    let mut complete = true;
+    let ok = 'read: loop {
         let got = unsafe { libc::syscall(libc::SYS_getdents64, dir, buf.as_mut_ptr(), buf.len()) };
         if got <= 0 {
-            ok = got == 0;
-            break;
+            break got == 0;
         }
         let got = (got as usize).min(buf.len());
         let mut off = 0;
         while off + NAME < got {
             let reclen = u16::from_ne_bytes([buf[off + 16], buf[off + 17]]) as usize;
             if reclen <= NAME || off + reclen > got {
-                ok = false;
-                break 'read;
+                break 'read false;
             }
             let name = &buf[off + NAME..off + reclen];
             let name = &name[..name.iter().position(|&b| b == 0).unwrap_or(name.len())];
@@ -948,8 +1251,7 @@ fn scan_session(pgid: i32, tag: Option<&str>, procs: &mut [Proc]) -> Option<usiz
                 Ok(s) => s,
                 Err(ReadError::Gone) => continue,
                 Err(ReadError::Failed) => {
-                    ok = false;
-                    break 'read;
+                    break 'read false;
                 }
             };
             if state == b'Z' {
@@ -964,19 +1266,25 @@ fn scan_session(pgid: i32, tag: Option<&str>, procs: &mut [Proc]) -> Option<usiz
                     Ok(found) => found,
                     Err(ReadError::Gone) => false,
                     Err(ReadError::Failed) => {
-                        ok = false;
-                        break 'read;
+                        break 'read false;
                     }
                 }
             };
-            procs[n] = Proc { pid, ppid, member };
-            n += 1;
-            if n == procs.len() {
-                break 'read;
+            if n < procs.len() {
+                procs[n] = Proc { pid, ppid, member };
+                n += 1;
+            } else {
+                // No room: this process's descendants can't be resolved.
+                complete = false;
+                if member {
+                    overflow(pid);
+                }
             }
         }
+    };
+    if dir != pre {
+        unsafe { libc::close(dir) };
     }
-    unsafe { libc::close(dir) };
     if !ok {
         return None;
     }
@@ -999,7 +1307,7 @@ fn scan_session(pgid: i32, tag: Option<&str>, procs: &mut [Proc]) -> Option<usiz
             break;
         }
     }
-    Some(n)
+    Some((n, complete))
 }
 
 fn reap_all() {
@@ -1014,68 +1322,110 @@ fn reap_all() {
 /// How long the session gets to exit after SIGTERM.
 pub const TEARDOWN_GRACE: Duration = Duration::from_secs(3);
 
-/// Stop the child's whole session (see `scan_session` for what belongs to
-/// it): SIGTERM, then SIGKILL whatever is left after `grace`, then wait up
-/// to two more seconds. Returns how many processes needed SIGKILL.
+/// What one round of signalling found.
+struct Left {
+    /// Processes found (and signalled).
+    found: usize,
+    /// Whether `found` covers the whole session: from its cgroup, or a
+    /// complete /proc scan. Unknown is never taken for empty.
+    known: bool,
+}
+
+/// Send `sig` (0: only look) to the session: every process in its cgroup
+/// (SIGKILL through `cgroup.kill`), the members a /proc scan finds (if
+/// `procs` is given) and the child's process group.
+fn signal_session(pgid: i32, sig: i32, procs: Option<&mut [Proc]>) -> Left {
+    reap_all();
+    let mut left = Left { found: 0, known: false };
+    if let (Some(list), Some(events)) = (cg_fd(&CG_PROCS), cg_fd(&CG_EVENTS)) {
+        let listed = cg_signal(list, if sig == libc::SIGKILL { 0 } else { sig });
+        if sig == libc::SIGKILL
+            && let Some(kill) = cg_fd(&CG_KILL)
+        {
+            unsafe { libc::write(kill, b"1".as_ptr().cast(), 1) };
+        }
+        if let (Some(n), Some(populated)) = (listed, cg_populated(events)) {
+            // Processes in a cgroup below it aren't listed, but count.
+            left.found += n.max(populated as usize);
+            left.known = true;
+        }
+    }
+    if let Some(procs) = procs {
+        let tag = SESSION_TAG.get().map(String::as_str);
+        let mut extra = 0;
+        let scanned = scan_session(pgid, tag, procs, |pid| {
+            if sig != 0 {
+                unsafe { libc::kill(pid, sig) };
+            }
+            extra += 1;
+        });
+        if let Some((n, complete)) = scanned {
+            for p in procs[..n].iter().filter(|p| p.member) {
+                if sig != 0 {
+                    unsafe { libc::kill(p.pid, sig) };
+                }
+                left.found += 1;
+            }
+            left.found += extra;
+            left.known |= complete;
+        }
+    }
+    if unsafe { libc::kill(-pgid, sig) } == 0 && !left.known {
+        left.found = left.found.max(1);
+    }
+    left
+}
+
+/// Stop the child's whole session: SIGTERM, then SIGKILL whatever is left
+/// after `grace`, then wait up to two more seconds. Returns how many
+/// processes needed SIGKILL.
 ///
-/// The child's process group is always signalled, whatever the scan finds:
-/// a scan that fails (no file descriptors left, say) means the session is
-/// unknown, not empty. The child itself is always in that group: it is a
-/// session leader (`setsid`), which can't change its process group.
+/// With a cgroup (see `contain`), the cgroup is the session: every process
+/// in it gets the signals, SIGKILL through `cgroup.kill`, and it being empty
+/// ends the wait, all through files opened at startup. The process group
+/// and a /proc scan (see `scan_session`) are always signalled too; without
+/// a cgroup they are all there is. A scan that fails (no file descriptors
+/// left, say) or is incomplete means the session is unknown, not empty.
+/// The child itself is always in its process group: it is a session leader
+/// (`setsid`), which can't change its process group.
 ///
 /// Also runs from the panic hook: no allocation, no logging, bounded time.
 /// If another teardown holds the scan buffer (a panic during teardown), only
-/// the process group is signalled.
+/// the cgroup and the process group are signalled.
 pub fn terminate_session(pgid: i32, grace: Duration) -> usize {
     if pgid <= 0 {
         return 0;
     }
-    let mut guard = match SCAN.try_lock() {
-        Ok(g) => g,
-        Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => {
-            unsafe { libc::kill(-pgid, libc::SIGTERM) };
-            std::thread::sleep(grace.min(Duration::from_millis(500)));
-            unsafe { libc::kill(-pgid, libc::SIGKILL) };
-            return 0;
-        }
+    let killed = match SCAN.try_lock() {
+        Ok(mut g) => stop_session(pgid, grace, Some(&mut g[..])),
+        Err(std::sync::TryLockError::Poisoned(p)) => stop_session(pgid, grace, Some(&mut p.into_inner()[..])),
+        Err(std::sync::TryLockError::WouldBlock) => stop_session(pgid, grace.min(Duration::from_millis(500)), None),
     };
-    let procs = &mut guard[..];
-    let tag = SESSION_TAG.get().map(String::as_str);
-    // Signal the members found and the process group (`sig` 0 only checks);
-    // returns how many processes are left: the members found, or if the
-    // scan failed, 1 while the process group still exists.
-    let mut signal_all = |sig: i32| -> usize {
-        reap_all();
-        let scanned = scan_session(pgid, tag, procs);
-        let mut left = 0;
-        for p in procs[..scanned.unwrap_or(0)].iter().filter(|p| p.member) {
-            if sig != 0 {
-                unsafe { libc::kill(p.pid, sig) };
-            }
-            left += 1;
-        }
-        let group_exists = unsafe { libc::kill(-pgid, sig) } == 0;
-        if scanned.is_none() && group_exists {
-            left = 1;
-        }
-        left
-    };
-    if signal_all(libc::SIGTERM) == 0 {
+    // A cgroup waytty made itself goes once empty (rmdir fails otherwise).
+    if let Some(dir) = CG_OWN_DIR.get() {
+        unsafe { libc::rmdir(dir.as_ptr()) };
+    }
+    killed
+}
+
+fn stop_session(pgid: i32, grace: Duration, mut procs: Option<&mut [Proc]>) -> usize {
+    let mut round = |sig: i32| signal_session(pgid, sig, procs.as_deref_mut());
+    let done = |l: &Left| l.known && l.found == 0;
+    if done(&round(libc::SIGTERM)) {
         return 0;
     }
     let deadline = Instant::now() + grace;
     while Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
-        if signal_all(0) == 0 {
+        if done(&round(0)) {
             return 0;
         }
     }
-    let killed = signal_all(libc::SIGKILL);
+    let killed = round(libc::SIGKILL).found;
     let deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
-        if signal_all(0) == 0 {
+        if done(&round(0)) {
             break;
         }
     }
@@ -1161,7 +1511,8 @@ mod scan_tests {
         let grandchild: i32 = line.trim().parse().unwrap();
         let pgid = child.id() as i32;
         let mut procs = vec![Proc { pid: 0, ppid: 0, member: false }; MAX_PROCS];
-        let n = scan_session(pgid, None, &mut procs).expect("scan");
+        let (n, complete) = scan_session(pgid, None, &mut procs, |_| {}).expect("scan");
+        assert!(complete);
         let member = |pid: i32| procs[..n].iter().any(|p| p.pid == pid && p.member);
         let (sh_found, sleep_found) = (member(pgid), member(grandchild));
         unsafe { libc::kill(grandchild, libc::SIGKILL) };
@@ -1170,6 +1521,51 @@ mod scan_tests {
         assert!(sh_found, "the process group leader");
         assert!(sleep_found, "a descendant in another session");
         assert!(!member(std::process::id() as i32), "not waytty itself");
+    }
+}
+
+#[cfg(test)]
+mod teardown_tests {
+    use super::*;
+
+    #[test]
+    fn incomplete_scan_still_reports_direct_members() {
+        // sleep in its own session: a direct member (its process group).
+        use std::os::unix::process::CommandExt;
+        let mut child = std::process::Command::new("sleep");
+        child.arg("30");
+        unsafe {
+            child.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+        let mut child = child.spawn().unwrap();
+        let pgid = child.id() as i32;
+        // No room at all: everything overflows.
+        let mut overflowed = Vec::new();
+        let r = scan_session(pgid, None, &mut [], |pid| overflowed.push(pid));
+        unsafe { libc::kill(pgid, libc::SIGKILL) };
+        let _ = child.wait();
+        assert_eq!(r, Some((0, false)), "incomplete, not empty");
+        assert!(overflowed.contains(&pgid), "the member is still found");
+    }
+
+    #[test]
+    fn reads_cgroup_files() {
+        let tmp = std::env::temp_dir().join(format!("waytty-cg-test-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("procs"), "4000000\n4000001\n").unwrap();
+        std::fs::write(tmp.join("events"), "populated 1\nfrozen 0\n").unwrap();
+        let procs = File::open(tmp.join("procs")).unwrap();
+        let events = File::open(tmp.join("events")).unwrap();
+        // Twice: the fd is rewound.
+        assert_eq!(cg_signal(procs.as_raw_fd(), 0), Some(2));
+        assert_eq!(cg_signal(procs.as_raw_fd(), 0), Some(2));
+        assert_eq!(cg_populated(events.as_raw_fd()), Some(true));
+        std::fs::write(tmp.join("events"), "populated 0\nfrozen 0\n").unwrap();
+        assert_eq!(cg_populated(events.as_raw_fd()), Some(false));
+        std::fs::remove_dir_all(tmp).unwrap();
     }
 }
 
