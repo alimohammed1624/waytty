@@ -1114,7 +1114,15 @@ fn environ_contains(pid: i32, needle: &[u8]) -> Result<bool, ReadError> {
     let mut found = false;
     loop {
         let n = unsafe { libc::read(fd, buf[have..].as_mut_ptr().cast(), buf.len() - have) };
-        if n <= 0 {
+        if n < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            // Not knowing is not "not found".
+            unsafe { libc::close(fd) };
+            return Err(ReadError::Failed);
+        }
+        if n == 0 {
             break;
         }
         have += n as usize;
