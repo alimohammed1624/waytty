@@ -265,7 +265,8 @@ pub fn run<G: Guest>(mut event_loop: EventLoop<'static, G>, g: &mut G, signals: 
             }
         }
         if let Err(e) = event_loop.dispatch(timeout, g) {
-            tracing::error!("event loop error: {e}");
+            // Reported (and the exit status made non-zero) after teardown.
+            g.core().fail(format!("event loop failed: {e}"));
             break;
         }
         tick(g);
