@@ -473,18 +473,29 @@ watchdog (waytty itself, in the session's cgroup and process group) that
 started the real command and holds one end of a socket pair with waytty.
 It reports the command's exit status to waytty but never exits on its own:
 it waits for waytty's end to close, which waytty does only after its own
-teardown, or by dying. Then it always lazily unmounts the FUSE filesystems
-in the session's private runtime dir and kills the whole cgroup, itself
+teardown, or by dying. Then it always kills the whole cgroup, itself
 included (without a cgroup: its process group, its descendants and
-everything carrying `WAYTTY_SESSION`). It checks what it is given first:
+everything carrying `WAYTTY_SESSION`). If waytty died, it first kills
+everything else, then lazily unmounts the FUSE filesystems in the session's
+private runtime dir, each unmount helper getting 2 seconds and all of them
+5 (a stuck one is killed): a stalled helper never keeps the session alive.
+It checks what it is given first:
 the runtime dir must be waytty's own `waytty-session-<pid>` (ours, 0700,
 not a symlink) and the cgroup exactly the one waytty made for it, or it
 leaves them alone.
 
 A panic runs the same teardown before waytty exits, then removes the private
 runtime dirs waytty made, lazily unmounting any FUSE filesystem left in
-them first. Removal never crosses into another filesystem: whatever is
-still mounted there stays, with the dirs holding it. Isolated sessions run
+them first (with the same time limits). Removal never crosses into another
+filesystem: whatever is still mounted there stays, with the dirs holding
+it. If `/proc/self/mountinfo` can't be read, nothing in them is deleted.
+
+The session's runtime dir holds a lock file, `.waytty.lock`, locked
+(`flock`) by waytty and its watchdog for as long as either lives. The next
+waytty to start removes dirs whose lock is free (left by a SIGKILL), through
+file descriptors, without following symlinks or crossing mounts, and
+unmounts nothing: a mounted subtree stays, logged. A dir without a lock file
+(from an older waytty) goes once the waytty its name names is gone. Isolated sessions run
 with `GVFS_DISABLE_FUSE=1`, so gvfs mounts nothing there. A runtime dir is only removed while it is still
 the one waytty created. The private `XDG_RUNTIME_DIR` waytty makes when none
 is set, if it holds the session's own runtime dir, loses only what waytty put

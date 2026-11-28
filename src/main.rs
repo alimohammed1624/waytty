@@ -299,11 +299,6 @@ fn run(cli: Cli, update_note: Option<String>, cleanup: &mut Cleanup) -> anyhow::
     let (mut launch, launch_notes) = session::launch(desktop, &cli.command, isolate)?;
     notes.extend(launch_notes);
     cleanup.private_runtime = session::ensure_runtime_dir()?;
-    if isolate && desktop != Some(Desktop::Gnome) {
-        let rt = session::child_runtime_dir()?;
-        launch.env.push(("XDG_RUNTIME_DIR".into(), rt.clone().into_os_string()));
-        cleanup.child_runtime = Some(rt);
-    }
 
     let (log_path, exclusive) = match &cli.log {
         Some(p) => (p.clone(), false),
@@ -330,8 +325,14 @@ fn run(cli: Cli, update_note: Option<String>, cleanup: &mut Cleanup) -> anyhow::
     if !isolate {
         tracing::warn!("--no-isolate: the nested session uses your real XDG config/data/state/cache dirs");
     }
-    // What runs killed before they could clean up left behind.
+    // What runs killed before they could clean up left behind. Before this
+    // run's session dir exists: one left with our pid is a leftover.
     session::sweep_stale_session_dirs();
+    if isolate && desktop != Some(Desktop::Gnome) {
+        let rt = session::child_runtime_dir()?;
+        launch.env.push(("XDG_RUNTIME_DIR".into(), rt.clone().into_os_string()));
+        cleanup.child_runtime = Some(rt);
+    }
     session::become_subreaper();
 
     let gnome_opts = gnome::Options {
