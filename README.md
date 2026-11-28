@@ -56,16 +56,23 @@ waytty
 ```
 
 That's it. Quit with <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>Q</kbd>.
+waytty keeps itself up to date (see [Updates](#updates)), so you run the
+installer once.
 
 <details>
 <summary>Details: what the installer does, options, platforms</summary>
 
 The installer downloads the latest
 [release](https://github.com/alimohammed1624/waytty/releases), checks its
-sha256 and installs `waytty` to `/usr/local/bin`, using sudo if you aren't
-root (it says why and asks first; the prompt reads from your terminal). If
-there's no sudo, or you decline, it installs to `~/.local/bin` and adds that
-to `PATH` in `~/.profile` (and `~/.bashrc`/`~/.zshrc` if you have them).
+sha256 and installs the binary to `~/.local/share/waytty/bin/waytty`, which
+you own, so waytty can [update itself](#updates). The `waytty` command is a
+symlink to it in `/usr/local/bin`, made with sudo if you aren't root (it says
+why and asks first; the prompt reads from your terminal). If there's no sudo,
+or you decline, the symlink goes to `~/.local/bin`, which it adds to `PATH`
+in `~/.profile` (and `~/.bashrc`/`~/.zshrc` if you have them). Run it as the
+user who will run waytty. Re-running it over an older install (0.1.2 and
+earlier put a root-owned binary in `/usr/local/bin`) replaces that file with
+the symlink.
 
 If none of labwc, sway, KDE Plasma, GNOME or Weston is installed, it
 installs labwc, foot and swaybg with apt, dnf, pacman or zypper (Weston where
@@ -78,7 +85,7 @@ it starts; see [Which desktop plain `waytty` runs](#which-desktop-plain-waytty-r
 | Variable | Effect |
 | --- | --- |
 | `WAYTTY_VERSION=v0.1.1` | Install that release instead of the latest |
-| `WAYTTY_INSTALL_DIR=DIR` | Install the binary to `DIR` |
+| `WAYTTY_INSTALL_DIR=DIR` | Put the `waytty` symlink in `DIR` |
 | `WAYTTY_DESKTOP=labwc\|sway\|kde\|gnome\|weston\|none` | Desktop to install if needed and pin for plain `waytty` (`kde` installs the Plasma workspace and KWin; `gnome` installs gnome-shell, PipeWire, WirePlumber, dconf and dbus) |
 | `WAYTTY_NO_SUDO=1` | Never use sudo |
 
@@ -350,6 +357,25 @@ starting it. Use it only if you want the nested desktop to use, and change,
 your real settings. `--isolate` is still accepted and does nothing (it is
 the default).
 
+### Updates
+
+On start, a release build of waytty checks GitHub for a newer release:
+at most once an hour (the answer is cached in
+`~/.local/state/waytty/update-check`), with a 2-second limit, and before it
+touches the terminal. If there is one, it downloads the tarball for your
+machine, checks it against its `.sha256`, checks that the new binary runs,
+replaces its own binary (written next to it, then renamed over it) and
+restarts itself with the same arguments, printing one line such as
+`waytty: updated 0.1.3 → 0.1.4`. When offline, or on any error, it starts
+normally and says nothing (the log has a note).
+
+If the binary isn't writable by you (an install by waytty 0.1.2's installer
+or older, which put a root-owned binary in `/usr/local/bin`), waytty prints
+one line asking you to re-run the installer once, and starts normally.
+
+Turn updates off with `--no-update` or `WAYTTY_NO_UPDATE=1`. Builds from
+source never update themselves.
+
 ### Stopping
 
 On exit, waytty stops the child's whole session, not only the direct child:
@@ -379,6 +405,7 @@ are handled by kitty first and never reach waytty.
 | `--desktop labwc\|sway\|kde\|gnome\|weston` | see [Install](#install) | Run a desktop preset instead of a command (see Desktops) |
 | `--isolate` | on | Accepted for compatibility; isolation is the default (see [Isolation](#isolation)) |
 | `--no-isolate` | off | Share your real XDG config/data/state/cache dirs, session bus and runtime dir with the nested session; prints a warning |
+| `--no-update` | off | Don't check for or install a newer release on start (also `WAYTTY_NO_UPDATE=1`; see [Updates](#updates)) |
 | `--log FILE` | `$XDG_RUNTIME_DIR/waytty-<pid>.log` | Log for waytty, its stderr and the child's output; created with mode 0600 and never through a symlink |
 | `--probe-timeout MS` | `3000` | How long to wait for the terminal's answers at startup |
 | `--no-wlr-env` | off | Don't set the `WLR_*` defaults for the child |

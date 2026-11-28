@@ -3,15 +3,19 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/alimohammed1624/waytty/main/install.sh | sh
 #
-# Installs the waytty binary onto your PATH and, if no supported desktop is
-# installed, labwc, foot and swaybg for it to run. Afterwards, `waytty` starts a
-# desktop. Uses sudo (asking first) when not run as root; without root it
-# installs to ~/.local/bin and skips the desktop.
+# Installs the waytty binary and, if no supported desktop is installed, labwc,
+# foot and swaybg for it to run. Afterwards, `waytty` starts a desktop. The
+# binary goes to ~/.local/share/waytty/bin/waytty, which you own, so waytty
+# can update itself; the `waytty` command on your PATH is a symlink to it.
+# Uses sudo (asking first) for the symlink in /usr/local/bin and the desktop
+# when not run as root; without root the symlink goes to ~/.local/bin and the
+# desktop is skipped. Re-running it replaces an older root-owned
+# /usr/local/bin/waytty with the symlink.
 #
 # Environment:
 #   WAYTTY_VERSION      release tag to install, e.g. v0.1.1 (default: latest)
-#   WAYTTY_INSTALL_DIR  where to put the binary (default: /usr/local/bin with
-#                       root or sudo, else ~/.local/bin)
+#   WAYTTY_INSTALL_DIR  where to put the `waytty` symlink (default:
+#                       /usr/local/bin with root or sudo, else ~/.local/bin)
 #   WAYTTY_DESKTOP      labwc, sway, kde, gnome, weston or none: install it
 #                       if needed and make it what plain `waytty` runs
 #                       (default: install labwc, or weston where labwc isn't
@@ -219,16 +223,26 @@ main() {
     [ "$(id -u)" = 0 ] && is_root=yes
     sudo_state=unknown
 
-    # The binary.
+    # The binary, where its owner can replace it: waytty updates itself.
+    data=${XDG_DATA_HOME:-$HOME/.local/share}
+    case $data in /*) ;; *) data=$HOME/.local/share ;; esac
+    bin_dir=$data/waytty/bin
+    mkdir -p "$bin_dir"
+    cp "$tmp/$name/waytty" "$bin_dir/.waytty.tmp"
+    chmod 755 "$bin_dir/.waytty.tmp"
+    mv -f "$bin_dir/.waytty.tmp" "$bin_dir/waytty"
+    say "Installed $bin_dir/waytty"
+
+    # The command on PATH: a symlink to the binary.
     if [ -n "${WAYTTY_INSTALL_DIR:-}" ]; then
         install_dir=$WAYTTY_INSTALL_DIR
         use_root=no
         if ! mkdir -p "$install_dir" 2>/dev/null || [ ! -w "$install_dir" ]; then
-            root_ok "install waytty to $install_dir" || err "cannot write to $install_dir"
+            root_ok "link waytty into $install_dir" || err "cannot write to $install_dir"
             use_root=yes
         fi
     else
-        why="install waytty to /usr/local/bin"
+        why="link waytty into /usr/local/bin"
         [ -z "$pkgs" ] || [ -z "$pm" ] || why="$why and $(echo "$pkgs" | sed 's/ /, /g') with $pm"
         if root_ok "$why" "install to ~/.local/bin, without a desktop"; then
             install_dir=/usr/local/bin
@@ -240,14 +254,21 @@ main() {
     fi
     run() { if [ "$use_root" = yes ]; then as_root "$@"; else "$@"; fi; }
     run mkdir -p "$install_dir"
-    run cp "$tmp/$name/waytty" "$install_dir/.waytty.tmp"
-    run chmod 755 "$install_dir/.waytty.tmp"
-    run mv -f "$install_dir/.waytty.tmp" "$install_dir/waytty"
-    say "Installed $install_dir/waytty"
+    link=$install_dir/waytty
+    if [ "$link" != "$bin_dir/waytty" ]; then
+        was=""
+        if [ -f "$link" ] && [ ! -L "$link" ]; then was=" (replacing the older binary there)"; fi
+        run ln -sfn "$bin_dir/waytty" "$link"
+        say "Linked $link -> $bin_dir/waytty$was"
+    fi
     # An older per-user install would shadow this one.
     old=$HOME/.local/bin/waytty
-    if [ "$install_dir" = /usr/local/bin ] && [ -f "$old" ]; then
+    if [ "$install_dir" = /usr/local/bin ] && { [ -f "$old" ] || [ -L "$old" ]; }; then
         rm -f "$old" && say "Removed the older $old"
+    fi
+    # An older root-owned binary that this run couldn't replace.
+    if [ "$install_dir" != /usr/local/bin ] && [ -f /usr/local/bin/waytty ] && [ ! -L /usr/local/bin/waytty ]; then
+        say "Note: the older /usr/local/bin/waytty may come first on your PATH; remove it with: sudo rm /usr/local/bin/waytty"
     fi
 
     # The desktop.

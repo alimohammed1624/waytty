@@ -111,6 +111,9 @@ ninja -C "$work/xkb-build" libxkbcommon.a
 ln -s "$work/xkb-build/libxkbcommon.a" "$work/libxkbcommon.a"
 export RUSTFLAGS="${RUSTFLAGS:-} -L native=$work"
 
+# The release marker: enables updating on start (src/update.rs), which
+# downloads the tarball for this target.
+export WAYTTY_RELEASE_TARGET="$target"
 cargo build --release --locked
 
 bin=$target_dir/release/waytty

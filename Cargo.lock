@@ -1747,6 +1747,7 @@ dependencies = [
  "flate2",
  "libc",
  "pipewire",
+ "sha2",
  "smithay",
  "tracing",
  "tracing-subscriber",

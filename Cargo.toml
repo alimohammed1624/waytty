@@ -16,6 +16,7 @@ clap = { version = "4", features = ["derive"] }
 flate2 = "1"
 libc = "0.2"
 pipewire = "0.10"
+sha2 = "0.10"
 smithay = { version = "0.7.0", default-features = false, features = ["wayland_frontend", "desktop", "renderer_pixman"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }

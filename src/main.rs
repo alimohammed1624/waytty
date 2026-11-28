@@ -13,6 +13,7 @@ mod pick;
 mod session;
 mod state;
 mod tty;
+mod update;
 mod wmdefault;
 mod writer;
 mod xkb_fallback;
@@ -85,6 +86,12 @@ struct Cli {
     #[arg(long, conflicts_with = "isolate")]
     no_isolate: bool,
 
+    /// Don't check for or install a newer release on start (also
+    /// WAYTTY_NO_UPDATE=1). Release builds otherwise check GitHub at most
+    /// once an hour and update themselves.
+    #[arg(long)]
+    no_update: bool,
+
     /// Graphics protocol selection.
     #[arg(long, value_enum, default_value_t = GraphicsMode::Auto)]
     graphics: GraphicsMode,
@@ -129,8 +136,10 @@ struct Cli {
 
 fn main() {
     let cli = Cli::parse();
+    // Before the terminal is touched; re-executes on success.
+    let update_note = update::maybe_update(cli.no_update);
     let mut cleanup = Cleanup::default();
-    let code = match run(cli, &mut cleanup) {
+    let code = match run(cli, update_note, &mut cleanup) {
         Ok(code) => {
             tty::restore_terminal();
             code
@@ -217,12 +226,12 @@ struct Cleanup {
     child_runtime: Option<PathBuf>,
 }
 
-fn run(cli: Cli, cleanup: &mut Cleanup) -> anyhow::Result<i32> {
+fn run(cli: Cli, update_note: Option<String>, cleanup: &mut Cleanup) -> anyhow::Result<i32> {
     // Every session is isolated unless --no-isolate: a nested desktop on the
     // user's own config rewrites it (a nested Plasma damaged a live Plasma
     // session that way), runs their autostart apps, and shares dconf, GOA,
     // Evolution and Tracker data with their real session.
-    let mut notes = Vec::new();
+    let mut notes: Vec<String> = update_note.into_iter().collect();
     let desktop = match cli.desktop {
         None if cli.command.is_empty() => {
             let (d, why) = pick::default_desktop()?;
