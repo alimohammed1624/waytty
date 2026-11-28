@@ -213,7 +213,7 @@ const WIREPLUMBER_CONF: &str = "wireplumber.profiles = {
 /// (`session::NO_SESSION_ID`), so the nested shell has no logind session at
 /// all and can't change the real one.
 pub fn prepare(launch: &mut Launch, opts: &Options) -> anyhow::Result<PathBuf> {
-    let rt = session::child_runtime_dir("waytty-gnome")?;
+    let rt = session::child_runtime_dir()?;
     match configure(launch, opts, &rt) {
         Ok(()) => Ok(rt),
         Err(e) => {

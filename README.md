@@ -265,7 +265,7 @@ as a viewer, much like gnome-remote-desktop does:
 
 1. The child is a private `dbus-run-session` that starts PipeWire,
    WirePlumber and `gnome-shell --headless --wayland --no-x11`, with its own
-   `XDG_RUNTIME_DIR` (`$XDG_RUNTIME_DIR/waytty-gnome-<pid>/`). No
+   `XDG_RUNTIME_DIR` (`$XDG_RUNTIME_DIR/waytty-session-<pid>/`). No
    gnome-session is involved. The private bus address comes back to waytty
    on a pipe. waytty uses your own session bus only to put the session in
    a scope of your systemd user manager (see [Stopping](#stopping)).
@@ -361,7 +361,7 @@ Isolated, the nested session gets:
   services (dconf, portals, gvfs, keyring, terminals' servers) run inside
   the isolated session, never in your real one.
 * Its own runtime dir, `$XDG_RUNTIME_DIR/waytty-session-<pid>/` (removed on
-  exit), so it can't reach your real session's bus, PipeWire and PulseAudio
+  exit; after a SIGKILL, by the next waytty to start), so it can't reach your real session's bus, PipeWire and PulseAudio
   sockets, keyring or systemd user manager. Nested sessions have no sound.
 * No logind session (see [GNOME](#gnome)), so it can't lock your real
   session, set its idle state or take its sleep inhibitors.
@@ -457,27 +457,35 @@ session's processes (systemd removes it when they are gone).
 
 Without a cgroup (no systemd user manager, as over SSH without
 `pam_systemd`), waytty falls back to finding the session through `/proc`:
-the child runs in its own process group, waytty is a child subreaper, so
-detached daemons stay its descendants, and anything carrying the
+the child runs in its own process group, its first process (the watchdog,
+below) is a child subreaper, so detached daemons stay its descendants
+(found through their parents alone, even ones that are non-dumpable or
+cleared their environment), and anything carrying the
 `WAYTTY_SESSION` variable waytty sets for the child counts too. The process
 group is signalled even if `/proc` can't be read, and a scan that fails or
 is cut short counts as "unknown", never as "nothing left". Only this
 fallback can miss a daemon: one that left both the process group and
 waytty's process tree while `/proc` can't be read.
 
-If waytty itself is killed (SIGKILL, say) and can't stop anything, the
-session's first process does it: a small watchdog (waytty itself, in the
-session's cgroup and process group) that started the real command and
-holds one end of a pipe only waytty can close. When waytty is gone it
-lazily unmounts the FUSE filesystems in the session's private runtime dir
-and kills the whole cgroup, itself included (without a cgroup: its process
-group and everything carrying `WAYTTY_SESSION`). Otherwise it only passes
-the command's exit status on to waytty.
+If waytty itself is killed (SIGKILL, say), at any point up to the end of
+its teardown, the session's first process still stops the session: a small
+watchdog (waytty itself, in the session's cgroup and process group) that
+started the real command and holds one end of a socket pair with waytty.
+It reports the command's exit status to waytty but never exits on its own:
+it waits for waytty's end to close, which waytty does only after its own
+teardown, or by dying. Then it always lazily unmounts the FUSE filesystems
+in the session's private runtime dir and kills the whole cgroup, itself
+included (without a cgroup: its process group, its descendants and
+everything carrying `WAYTTY_SESSION`). It checks what it is given first:
+the runtime dir must be waytty's own `waytty-session-<pid>` (ours, 0700,
+not a symlink) and the cgroup exactly the one waytty made for it, or it
+leaves them alone.
 
 A panic runs the same teardown before waytty exits, then removes the private
 runtime dirs waytty made, lazily unmounting any FUSE filesystem left in
-them first. Isolated sessions run with `GVFS_DISABLE_FUSE=1`, so gvfs
-mounts nothing there. A runtime dir is only removed while it is still
+them first. Removal never crosses into another filesystem: whatever is
+still mounted there stays, with the dirs holding it. Isolated sessions run
+with `GVFS_DISABLE_FUSE=1`, so gvfs mounts nothing there. A runtime dir is only removed while it is still
 the one waytty created. The private `XDG_RUNTIME_DIR` waytty makes when none
 is set, if it holds the session's own runtime dir, loses only what waytty put
 there and is then removed only if empty.

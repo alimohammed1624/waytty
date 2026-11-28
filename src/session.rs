@@ -8,7 +8,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -414,16 +414,136 @@ pub fn launch(desktop: Option<Desktop>, command: &[OsString], isolate: bool) -> 
     Ok((Launch { argv, env, isolate, runtime_dir: None }, notes))
 }
 
-/// A private runtime dir for an isolated session,
-/// `$XDG_RUNTIME_DIR/waytty-<pid>`, mode 0700. Keeps the session off the
-/// real session's sockets (its bus, PipeWire and PulseAudio, the systemd
-/// user manager, the keyring). `remove_runtime_dirs` removes it on exit.
-pub fn child_runtime_dir(prefix: &str) -> anyhow::Result<PathBuf> {
+/// The name of a session's private runtime dir, before `-<pid>`.
+const SESSION_DIR_PREFIX: &str = "waytty-session-";
+
+/// A private runtime dir for an isolated session (and GNOME),
+/// `$XDG_RUNTIME_DIR/waytty-session-<pid>`, mode 0700. Keeps the session off
+/// the real session's sockets (its bus, PipeWire and PulseAudio, the systemd
+/// user manager, the keyring). `remove_runtime_dirs` removes it on exit;
+/// after a SIGKILL, the next waytty does (`sweep_stale_session_dirs`).
+pub fn child_runtime_dir() -> anyhow::Result<PathBuf> {
     let base = std::env::var_os("XDG_RUNTIME_DIR").context("XDG_RUNTIME_DIR is not set")?;
-    let rt = PathBuf::from(base).join(format!("{prefix}-{}", std::process::id()));
+    let rt = PathBuf::from(base).join(format!("{SESSION_DIR_PREFIX}{}", std::process::id()));
     DirBuilder::new().mode(0o700).create(&rt).with_context(|| format!("creating {}", rt.display()))?;
     register_runtime_dir(&rt);
     Ok(rt)
+}
+
+/// A session runtime dir that checked out (see `check_session_dir`).
+struct SessionDir {
+    /// Canonical: its parent's symlinks resolved.
+    path: PathBuf,
+    /// The pid in its name: the waytty that made it.
+    pid: u32,
+    dev: u64,
+    ino: u64,
+    /// Its last status change (seconds since the epoch).
+    ctime: i64,
+}
+
+/// Check that `dir` is a session runtime dir (`child_runtime_dir`) of ours,
+/// of waytty `pid` if given: named `waytty-session-<pid>`, a real dir (not
+/// a symlink), ours, mode 0700, in a runtime dir of ours that nobody else
+/// can write to: the user's (`/run/user/<uid>`, or `user_rt`, the
+/// `XDG_RUNTIME_DIR` waytty runs with) or one waytty made
+/// (`ensure_runtime_dir`). Anything else isn't waytty's to clean up.
+fn check_session_dir(dir: &Path, user_rt: Option<&Path>, pid: Option<u32>) -> Result<SessionDir, String> {
+    use std::os::unix::fs::MetadataExt;
+    let uid = unsafe { libc::getuid() };
+    let name = dir.file_name().and_then(OsStr::to_str).ok_or("no name")?;
+    let digits = name.strip_prefix(SESSION_DIR_PREFIX).ok_or("not a session dir name")?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("not a session dir name".into());
+    }
+    let named: u32 = digits.parse().map_err(|_| "not a session dir name")?;
+    if pid.is_some_and(|p| p != named) {
+        return Err(format!("not waytty {}'s", pid.unwrap_or_default()));
+    }
+    let parent = dir.parent().ok_or("no parent")?;
+    let parent = std::fs::canonicalize(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    let canon = |p: &Path| std::fs::canonicalize(p).ok();
+    let fallback = format!("waytty-runtime-{uid}-");
+    let is_root = canon(Path::new(&format!("/run/user/{uid}"))).as_deref() == Some(parent.as_path())
+        || user_rt.and_then(canon).as_deref() == Some(parent.as_path())
+        || parent
+            .file_name()
+            .and_then(OsStr::to_str)
+            .and_then(|n| n.strip_prefix(&fallback))
+            .is_some_and(|rest| rest.len() == 6);
+    if !is_root {
+        return Err(format!("{} is not a runtime dir of ours", parent.display()));
+    }
+    let pm = std::fs::metadata(&parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    if pm.uid() != uid || pm.mode() & 0o022 != 0 {
+        return Err(format!("{} is not ours alone", parent.display()));
+    }
+    let path = parent.join(name);
+    let m = std::fs::symlink_metadata(&path).map_err(|e| format!("{e}"))?;
+    if !m.file_type().is_dir() {
+        return Err("not a directory".into());
+    }
+    if m.uid() != uid || m.mode() & 0o7777 != 0o700 {
+        return Err(format!("owner {} mode {:o}, not ours with 0700", m.uid(), m.mode() & 0o7777));
+    }
+    Ok(SessionDir { path, pid: named, dev: m.dev(), ino: m.ino(), ctime: m.ctime() })
+}
+
+/// Whether the waytty that made `d` is gone: its pid is free, or taken by a
+/// process that started after `d` last changed (so it can't be the one that
+/// made it).
+fn session_dir_stale(d: &SessionDir) -> bool {
+    let Ok(pid) = i32::try_from(d.pid) else { return false };
+    if pid == std::process::id() as i32 {
+        return false;
+    }
+    if unsafe { libc::kill(pid, 0) } != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+        return true;
+    }
+    let started = || -> Option<i64> {
+        let (_, _, _, ticks) = read_stat(pid).ok()?;
+        let stat = std::fs::read_to_string("/proc/stat").ok()?;
+        let boot: i64 = stat.lines().find_map(|l| l.strip_prefix("btime "))?.trim().parse().ok()?;
+        let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+        (hz > 0).then(|| boot + (ticks / hz as u64) as i64)
+    };
+    started().is_some_and(|s| s > d.ctime + 1)
+}
+
+/// Remove the session runtime dirs that earlier runs, killed before they
+/// could (SIGKILL, say), left in `XDG_RUNTIME_DIR`: their sockets, locks,
+/// GNOME and PipeWire dirs. Only dirs that pass `check_session_dir` and whose
+/// waytty is gone (`session_dir_stale`); FUSE filesystems in them are
+/// unmounted first, and nothing on another filesystem is deleted.
+pub fn sweep_stale_session_dirs() {
+    let Some(rt) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from) else { return };
+    let Ok(entries) = std::fs::read_dir(&rt) else { return };
+    for e in entries.flatten() {
+        if !e.file_name().as_encoded_bytes().starts_with(SESSION_DIR_PREFIX.as_bytes()) {
+            continue;
+        }
+        let path = e.path();
+        let d = match check_session_dir(&path, Some(&rt), None) {
+            Ok(d) => d,
+            Err(why) => {
+                tracing::warn!("leaving {} alone: {why}", path.display());
+                continue;
+            }
+        };
+        if !session_dir_stale(&d) {
+            continue;
+        }
+        unmount_fuse_under(&d.path);
+        let rd = RuntimeDir { path: d.path.clone(), dev: d.dev, ino: d.ino };
+        let Ok(Some(fd)) = open_verified(&rd) else { continue };
+        let emptied = empty_session_dir(&fd, &d.path);
+        drop(fd);
+        match emptied.then(|| std::fs::remove_dir(&d.path)) {
+            Some(Ok(())) => tracing::info!("removed {}, left behind by waytty {}", d.path.display(), d.pid),
+            Some(Err(e)) => tracing::warn!("not removing {}: {e}", d.path.display()),
+            None => {}
+        }
+    }
 }
 
 /// A runtime dir waytty created: its path, device and inode.
@@ -497,13 +617,7 @@ fn remove_dirs(dirs: &[RuntimeDir], files: &[PathBuf]) {
         };
         let ok = if inner.is_empty() {
             unmount_fuse_under(&d.path);
-            match clear_dir(fd.as_raw_fd()) {
-                Ok(()) => true,
-                Err(e) => {
-                    tracing::warn!("emptying {}: {e}", d.path.display());
-                    false
-                }
-            }
+            empty_session_dir(&fd, &d.path)
         } else {
             // Only what waytty put there.
             for f in files.iter().filter(|f| f.parent() == Some(d.path.as_path())) {
@@ -552,9 +666,53 @@ fn open_verified(d: &RuntimeDir) -> Result<Option<OwnedFd>, ()> {
     Ok(Some(fd))
 }
 
-/// Delete everything in the directory open as `dir`, never following
-/// symlinks: every name is resolved relative to its verified parent.
-fn clear_dir(dir: libc::c_int) -> std::io::Result<()> {
+/// Empty the session runtime dir `path`, open as `fd`, except for what is
+/// on another filesystem (see `clear_dir`). Returns whether that emptied it.
+fn empty_session_dir(fd: &OwnedFd, path: &Path) -> bool {
+    // Mount points in mountinfo are canonical paths.
+    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mounts = match std::fs::read_to_string("/proc/self/mountinfo") {
+        Ok(info) => mounts_under(&info, &canon),
+        Err(e) => {
+            // Still never crossing one (see `clear_dir`).
+            tracing::warn!("reading /proc/self/mountinfo: {e}");
+            Vec::new()
+        }
+    };
+    if mounts.iter().any(|m| m.as_path() == canon) {
+        tracing::warn!("not removing {}: a filesystem is mounted on it", path.display());
+        return false;
+    }
+    match clear_dir(fd.as_raw_fd(), &canon, &mounts) {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::warn!("emptying {}: {e}", path.display());
+            false
+        }
+    }
+}
+
+/// The mount (id, if the kernel says, and device) of the file open as `fd`.
+fn mount_of(fd: libc::c_int) -> Option<(Option<u64>, u64)> {
+    let mut stx: libc::statx = unsafe { std::mem::zeroed() };
+    let r = unsafe { libc::statx(fd, c"".as_ptr(), libc::AT_EMPTY_PATH, libc::STATX_MNT_ID, &mut stx) };
+    if r != 0 {
+        return None;
+    }
+    let id = (stx.stx_mask & libc::STATX_MNT_ID != 0).then_some(stx.stx_mnt_id);
+    Some((id, libc::makedev(stx.stx_dev_major, stx.stx_dev_minor)))
+}
+
+/// Delete everything in the directory open as `dir` (at `path`, canonical),
+/// never following symlinks (every name is resolved relative to its
+/// verified parent) and never crossing into another filesystem: a mount
+/// point in `mounts` is never even opened (a FUSE one could hang), and a dir
+/// that turns out to be on another mount than `dir` (mounted since) is left
+/// alone. Either is logged and makes the result an error, so the dirs above
+/// stay too.
+fn clear_dir(dir: libc::c_int, path: &Path, mounts: &[PathBuf]) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let here = mount_of(dir).ok_or_else(std::io::Error::last_os_error)?;
     let names = {
         let dup = unsafe { libc::fcntl(dir, libc::F_DUPFD_CLOEXEC, 0) };
         if dup < 0 {
@@ -583,6 +741,12 @@ fn clear_dir(dir: libc::c_int) -> std::io::Result<()> {
     };
     let mut result = Ok(());
     for name in names {
+        let sub_path = path.join(OsStr::from_bytes(name.to_bytes()));
+        if mounts.contains(&sub_path) {
+            tracing::warn!("not removing {}: a filesystem is mounted there", sub_path.display());
+            result = Err(std::io::Error::from_raw_os_error(libc::EBUSY));
+            continue;
+        }
         if unsafe { libc::unlinkat(dir, name.as_ptr(), 0) } == 0 {
             continue;
         }
@@ -598,10 +762,16 @@ fn clear_dir(dir: libc::c_int) -> std::io::Result<()> {
             libc::openat(dir, name.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
         };
         if sub >= 0 {
-            let r = clear_dir(sub);
+            let r = if mount_of(sub) == Some(here) {
+                clear_dir(sub, &sub_path, mounts)
+            } else {
+                tracing::warn!("not removing {}: it is on another filesystem", sub_path.display());
+                Err(std::io::Error::from_raw_os_error(libc::EXDEV))
+            };
             unsafe { libc::close(sub) };
             if r.is_err() {
                 result = r;
+                continue;
             }
         }
         if unsafe { libc::unlinkat(dir, name.as_ptr(), libc::AT_REMOVEDIR) } != 0 {
@@ -620,34 +790,46 @@ pub fn link_socket(rt: &Path, socket_name: &OsStr) -> anyhow::Result<()> {
         .with_context(|| format!("creating {}", link.display()))
 }
 
+/// The mount points in `mountinfo` (/proc/self/mountinfo's contents), with
+/// their filesystem types.
+fn mount_points(mountinfo: &str) -> impl Iterator<Item = (&str, PathBuf)> {
+    mountinfo.lines().filter_map(|line| {
+        let (pre, post) = line.split_once(" - ")?;
+        let mp = pre.split(' ').nth(4)?;
+        Some((post.split(' ').next()?, PathBuf::from(OsString::from_vec(unescape_mountinfo(mp)))))
+    })
+}
+
+/// The mount points in `mountinfo` at or under `dir` (canonical).
+fn mounts_under(mountinfo: &str, dir: &Path) -> Vec<PathBuf> {
+    mount_points(mountinfo).map(|(_, mp)| mp).filter(|mp| mp.starts_with(dir)).collect()
+}
+
 /// Lazily unmount the FUSE filesystems under `dir` that portal and gvfs
 /// daemons may have left there (their daemons may still be running, or be
-/// gone and the mounts disconnected).
+/// gone and the mounts disconnected). Other mounts are left alone (only
+/// FUSE ones are the user's to unmount); `clear_dir` never crosses them.
 fn unmount_fuse_under(dir: &Path) {
     let Ok(mounts) = std::fs::read_to_string("/proc/self/mountinfo") else { return };
-    for line in mounts.lines() {
-        let Some((pre, post)) = line.split_once(" - ") else { continue };
-        let Some(mp) = pre.split(' ').nth(4) else { continue };
-        if !post.split(' ').next().is_some_and(|t| t == "fuse" || t.starts_with("fuse.")) {
-            continue;
-        }
-        let mp = PathBuf::from(OsString::from_vec(unescape_mountinfo(mp)));
-        if !mp.starts_with(dir) {
+    // Mount points in mountinfo are canonical paths: `dir` may not be.
+    let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    for (fstype, mp) in mount_points(&mounts) {
+        if !(fstype == "fuse" || fstype.starts_with("fuse.")) || !mp.starts_with(&dir) {
             continue;
         }
         let tries: [(&str, &[&str]); 3] = [("fusermount3", &["-u", "-z"]), ("fusermount", &["-u", "-z"]), ("umount", &["-l"])];
-        for (prog, args) in tries {
-            let ok = std::process::Command::new(prog)
-                .args(args)
+        let ok = tries.iter().any(|(prog, args)| {
+            std::process::Command::new(prog)
+                .args(*args)
                 .arg(&mp)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .status()
-                .is_ok_and(|s| s.success());
-            if ok {
-                break;
-            }
+                .is_ok_and(|s| s.success())
+        });
+        if !ok {
+            eprintln!("waytty: couldn't unmount {}", mp.display());
         }
     }
 }
@@ -676,32 +858,82 @@ fn unescape_mountinfo(s: &str) -> Vec<u8> {
 /// `watchdog`).
 pub const WATCHDOG_ARG: &str = "--waytty-watchdog";
 
-/// Gate messages: the session is in a cgroup of its own, or it isn't.
+/// Gate messages: the session is in a cgroup of its own (followed by that
+/// cgroup's path, as in /proc/PID/cgroup), or it isn't.
 const GATE_CGROUP: u8 = b'c';
 const GATE_NO_CGROUP: u8 = b'p';
+/// The watchdog's message when the command exited, followed by one byte:
+/// its exit status (128 + the signal if it was killed).
+const LINK_EXITED: u8 = b'x';
+
+/// waytty's end of the link to the watchdog once the gate is open (-1:
+/// none). It stays open until teardown is over (`terminate_session` closes
+/// it): its end of file tells the watchdog to stop whatever is left.
+static LINK: AtomicI32 = AtomicI32::new(-1);
 
 /// Holds the spawned child, the watchdog, before it runs anything, so it
 /// can be put in its own cgroup first (see `contain`): no process of the
-/// session ever starts outside it. The pipe stays open for as long as waytty
-/// runs: the watchdog takes its end of file for waytty's death.
+/// session ever starts outside it. Then the link between waytty and the
+/// watchdog (a socket pair): see `watchdog`.
 pub struct Gate {
     fd: OwnedFd,
     /// The real command's name, for messages.
     pub name: String,
 }
 
+/// waytty's end of the link to the watchdog: readable when the watchdog
+/// reports the command's exit (see `link_event`).
+pub struct Link(i32);
+
+impl std::os::fd::AsFd for Link {
+    fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        // Open until `terminate_session`, after the event loop is done.
+        unsafe { std::os::fd::BorrowedFd::borrow_raw(self.0) }
+    }
+}
+
+/// What the watchdog said.
+pub enum LinkEvent {
+    /// The command exited with this status.
+    Exited(i32),
+    /// The watchdog is gone.
+    Closed,
+    /// Nothing (yet).
+    None,
+}
+
+/// Read the watchdog's next message from `link`.
+pub fn link_event(link: &Link) -> LinkEvent {
+    let mut buf = [0u8; 16];
+    let n = unsafe { libc::recv(link.0, buf.as_mut_ptr().cast(), buf.len(), libc::MSG_DONTWAIT) };
+    match n {
+        0 => LinkEvent::Closed,
+        n if n < 0 => match std::io::Error::last_os_error().raw_os_error() {
+            Some(libc::EAGAIN | libc::EINTR) => LinkEvent::None,
+            _ => LinkEvent::Closed,
+        },
+        n if n >= 2 && buf[0] == LINK_EXITED => LinkEvent::Exited(buf[1] as i32),
+        _ => LinkEvent::None,
+    }
+}
+
 impl Gate {
-    /// Let the watchdog start the real command; `contained`: the session is
-    /// in a cgroup of its own. The write end is then kept open until waytty
-    /// exits (it is close-on-exec, so nothing else waytty starts holds it).
-    pub fn open(self, contained: bool) {
+    /// Let the watchdog start the real command. `cgroup`: the cgroup of its
+    /// own the session is in, if any (`contain`); the watchdog checks it is
+    /// in exactly that one before it ever writes its `cgroup.kill`. Returns
+    /// the link, kept open until `terminate_session` (it is close-on-exec,
+    /// so nothing else waytty starts holds it).
+    pub fn open(self, cgroup: Option<&str>) -> Link {
         use std::os::fd::IntoRawFd;
-        let msg = if contained { GATE_CGROUP } else { GATE_NO_CGROUP };
-        let n = unsafe { libc::write(self.fd.as_raw_fd(), [msg].as_ptr().cast(), 1) };
-        if n != 1 {
+        let mut msg = vec![if cgroup.is_some() { GATE_CGROUP } else { GATE_NO_CGROUP }];
+        msg.extend_from_slice(cgroup.unwrap_or_default().as_bytes());
+        let n = unsafe { libc::send(self.fd.as_raw_fd(), msg.as_ptr().cast(), msg.len(), libc::MSG_NOSIGNAL) };
+        if n != msg.len() as isize {
             tracing::warn!("starting {}: {}", self.name, std::io::Error::last_os_error());
         }
-        let _ = self.fd.into_raw_fd();
+        let fd = self.fd.into_raw_fd();
+        LINK.store(fd, Ordering::Relaxed);
+        Link(fd)
     }
 }
 
@@ -716,11 +948,13 @@ impl Launch {
         if find_in_path(&self.argv[0]).is_none() {
             bail!("`{}` not found (not in PATH, or not executable)", self.argv[0].to_string_lossy());
         }
+        // Datagrams with an end: the gate message, the exit status, and
+        // either side's end of file.
         let mut fds = [0; 2];
-        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-            return Err(std::io::Error::last_os_error()).context("creating a pipe");
+        if unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0, fds.as_mut_ptr()) } != 0 {
+            return Err(std::io::Error::last_os_error()).context("creating a socket pair");
         }
-        let (gate_read, gate_write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+        let (theirs, ours) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
         // This very binary, even if it was replaced or deleted since.
         let mut cmd = std::process::Command::new("/proc/self/exe");
         cmd.arg0("waytty-watchdog");
@@ -736,7 +970,7 @@ impl Launch {
             .env(SESSION_TAG_VAR, session_tag())
             .env_remove("WAYLAND_SOCKET")
             .env_remove("DISPLAY")
-            .stdin(gate_read)
+            .stdin(theirs)
             .stdout(log.try_clone()?)
             .stderr(log.try_clone()?);
         unsafe {
@@ -749,7 +983,7 @@ impl Launch {
             });
         }
         let name = Path::new(&self.argv[0]).file_name().unwrap_or(self.argv[0].as_os_str()).to_string_lossy().into_owned();
-        Ok((cmd, Gate { fd: gate_write, name }))
+        Ok((cmd, Gate { fd: ours, name }))
     }
 }
 
@@ -767,16 +1001,28 @@ extern "C" fn forward_signal(sig: libc::c_int) {
 }
 
 /// `waytty --waytty-watchdog RUNTIME_DIR COMMAND...`: the session's first
-/// process, in its cgroup and process group, holding the gate pipe on stdin.
+/// process, in its cgroup and process group, with its link to waytty (a
+/// socket pair, see `Gate`) on stdin. A child subreaper: every process of
+/// the session that loses its parent becomes its child, so it is found by
+/// its parent chain alone (no need to read its environment).
 ///
-/// It waits at the gate, then starts COMMAND (stdin from /dev/null) and
-/// exits with its status (128 + the signal if it was killed), forwarding
-/// termination signals sent to it alone. waytty never closes its end of the
-/// pipe, so end of file means waytty died without a teardown (SIGKILL, say):
-/// the watchdog then lazily unmounts the FUSE filesystems in RUNTIME_DIR (if
-/// not empty) and kills the whole session, itself included, through its
-/// cgroup's `cgroup.kill`; without a cgroup, every process of its process
-/// group and every process carrying the session tag (see `SESSION_TAG_VAR`).
+/// It waits at the gate, then starts COMMAND (stdin from /dev/null),
+/// forwards termination signals sent to it alone to it, and reports its
+/// exit status to waytty (128 + the signal if it was killed). It never
+/// exits because the command did: it waits for the link's end of file,
+/// which comes when waytty is done with its own teardown or dies (SIGKILL,
+/// say). Then it always stops whatever is left: it lazily unmounts the FUSE
+/// filesystems in RUNTIME_DIR (if not empty) and kills the whole session,
+/// itself included, through its cgroup's `cgroup.kill`; without a cgroup,
+/// every process of its process group, every descendant (orphans included,
+/// see above) and every process carrying the session tag (see
+/// `SESSION_TAG_VAR`). After a normal teardown, nothing is left.
+///
+/// Nothing it is given is taken on trust: the link's other end must be its
+/// parent (waytty), RUNTIME_DIR must be that waytty's session runtime dir
+/// (see `check_session_dir`), the cgroup must be exactly the one waytty made
+/// for it, and the tag must be that waytty's. Whatever doesn't check out is
+/// left alone.
 ///
 /// waytty itself rather than a shell: no quoting, a real cgroup check, and
 /// the same /proc scan as teardown.
@@ -786,37 +1032,77 @@ pub fn watchdog(args: Vec<OsString>) -> ! {
         eprintln!("waytty: {WATCHDOG_ARG} needs a runtime dir and a command");
         std::process::exit(2);
     };
+    let refuse = || -> ! {
+        eprintln!("waytty: {WATCHDOG_ARG} is for waytty's own use");
+        std::process::exit(2);
+    };
     // waytty starts it in a session of its own: its process group is the
     // session's, never someone else's.
     if unsafe { libc::getsid(0) } != std::process::id() as i32 {
-        eprintln!("waytty: {WATCHDOG_ARG} is for waytty's own use");
-        std::process::exit(2);
+        refuse();
     }
-    let read = |fd: i32| loop {
-        let mut b = 0u8;
-        let n = unsafe { libc::read(fd, (&raw mut b).cast(), 1) };
+    // The other end of the link is waytty, our parent (for a socket pair,
+    // the peer is the process that made it).
+    let waytty = unsafe { libc::getppid() };
+    let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let peer = unsafe { libc::getsockopt(0, libc::SOL_SOCKET, libc::SO_PEERCRED, (&raw mut cred).cast(), &mut len) };
+    if peer != 0 || cred.pid != waytty || cred.uid != unsafe { libc::getuid() } {
+        refuse();
+    }
+    let runtime_dir = (!runtime_dir.is_empty()).then(|| Path::new(runtime_dir)).and_then(|d| {
+        let user_rt = initial_env(waytty, "XDG_RUNTIME_DIR");
+        check_session_dir(d, user_rt.as_deref(), Some(waytty as u32))
+            .inspect_err(|e| eprintln!("waytty-watchdog: won't unmount anything in {}: {e}", d.display()))
+            .ok()
+    });
+    let tag = std::env::var(SESSION_TAG_VAR).ok().filter(|t| {
+        let ok = tag_of(t, waytty);
+        if !ok {
+            eprintln!("waytty-watchdog: ignoring {SESSION_TAG_VAR}={t}: not waytty {waytty}'s");
+        }
+        ok
+    });
+    // As a subreaper from the start, nothing the session starts can escape
+    // to init by double-forking.
+    unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) };
+
+    // waytty gone before it opened the gate: nothing was started.
+    let mut gate = [0u8; 4096];
+    let n = loop {
+        let n = unsafe { libc::recv(0, gate.as_mut_ptr().cast(), gate.len(), 0) };
         if n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
             continue;
         }
-        break (n == 1).then_some(b);
+        break n;
     };
-    // waytty gone before it opened the gate: nothing was started.
-    let Some(msg) = read(0) else { std::process::exit(1) };
-    let cg_kill = if msg == GATE_CGROUP { own_cgroup_kill() } else { None };
-    // The pipe moves to a close-on-exec fd; the command gets /dev/null.
-    let guard = unsafe { libc::fcntl(0, libc::F_DUPFD_CLOEXEC, 3) };
+    if n <= 0 {
+        std::process::exit(1);
+    }
+    let gate = &gate[..n as usize];
+    let cg_kill = match gate.split_first() {
+        Some((&GATE_CGROUP, cg)) => own_cgroup_kill(cg, waytty),
+        _ => None,
+    };
+    // The link moves to a close-on-exec fd; the command gets /dev/null.
+    let link = unsafe { libc::fcntl(0, libc::F_DUPFD_CLOEXEC, 3) };
     let null = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
-    if guard < 0 || null < 0 || unsafe { libc::dup2(null, 0) } < 0 {
+    if link < 0 || null < 0 || unsafe { libc::dup2(null, 0) } < 0 {
         eprintln!("waytty-watchdog: {}", std::io::Error::last_os_error());
         std::process::exit(1);
     }
     unsafe { libc::close(null) };
+    let report = |code: i32| {
+        let msg = [LINK_EXITED, code.clamp(0, 255) as u8];
+        unsafe { libc::send(link, msg.as_ptr().cast(), msg.len(), libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT) };
+    };
 
-    let child = match std::process::Command::new(program).args(rest).spawn() {
-        Ok(c) => c,
+    let pid = match std::process::Command::new(program).args(rest).spawn() {
+        Ok(c) => c.id() as i32,
         Err(e) => {
             eprintln!("waytty: starting {}: {e}", program.to_string_lossy());
-            std::process::exit(if e.kind() == std::io::ErrorKind::NotFound { 127 } else { 126 });
+            report(if e.kind() == std::io::ErrorKind::NotFound { 127 } else { 126 });
+            0
         }
     };
     // What only the command was to inherit (GNOME's address pipe): a pipe
@@ -827,14 +1113,12 @@ pub fn watchdog(args: Vec<OsString>) -> ! {
             unsafe { libc::close(fd) };
         }
     }
-    let pid = child.id() as i32;
-    drop(child);
     WATCHED.store(pid, Ordering::Relaxed);
     for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGQUIT] {
         unsafe { libc::signal(sig, forward_signal as *const () as libc::sighandler_t) };
     }
-    // SIGCHLD stays blocked except while waiting in ppoll, so the
-    // command's exit always interrupts the wait.
+    // SIGCHLD stays blocked except while waiting in ppoll, so a child's
+    // exit always interrupts the wait.
     unsafe {
         libc::signal(libc::SIGCHLD, ignore_signal as *const () as libc::sighandler_t);
         let mut set: libc::sigset_t = std::mem::zeroed();
@@ -842,45 +1126,44 @@ pub fn watchdog(args: Vec<OsString>) -> ! {
         libc::sigaddset(&mut set, libc::SIGCHLD);
         libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
     }
-    // Only waytty writes to the pipe, and only the gate message: wait for
-    // its end (waytty died) or the command's exit. When both have come,
-    // waytty's death wins: the command may have exited because of it.
-    let waytty_gone = || {
-        let mut pfd = libc::pollfd { fd: guard, events: libc::POLLIN, revents: 0 };
-        (unsafe { libc::poll(&mut pfd, 1, 0) }) == 1 && read(guard).is_none()
+    // Only waytty writes to the link, and only the gate message: wait for
+    // its end, reaping the command (reported) and orphans (not) meanwhile.
+    let link_closed = || {
+        let mut b = 0u8;
+        let n = unsafe { libc::recv(link, (&raw mut b).cast(), 1, libc::MSG_DONTWAIT) };
+        n == 0 || (n < 0 && !matches!(std::io::Error::last_os_error().raw_os_error(), Some(libc::EAGAIN | libc::EINTR)))
     };
     loop {
-        if waytty_gone() {
+        loop {
+            let mut status = 0;
+            let p = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
+            if p <= 0 {
+                break;
+            }
+            if p == pid {
+                WATCHED.store(0, Ordering::Relaxed);
+                report(if libc::WIFEXITED(status) {
+                    libc::WEXITSTATUS(status)
+                } else if libc::WIFSIGNALED(status) {
+                    128 + libc::WTERMSIG(status)
+                } else {
+                    1
+                });
+            }
+        }
+        if link_closed() {
             break;
         }
-        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-        let exited = unsafe {
-            libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT)
-        } == 0
-            && unsafe { info.si_pid() } == pid;
-        if exited {
-            WATCHED.store(0, Ordering::Relaxed);
-            let mut status = 0;
-            unsafe { libc::waitpid(pid, &mut status, 0) };
-            let code = if libc::WIFEXITED(status) {
-                libc::WEXITSTATUS(status)
-            } else if libc::WIFSIGNALED(status) {
-                128 + libc::WTERMSIG(status)
-            } else {
-                1
-            };
-            std::process::exit(code);
-        }
-        let mut pfd = libc::pollfd { fd: guard, events: libc::POLLIN, revents: 0 };
+        let mut pfd = libc::pollfd { fd: link, events: libc::POLLIN, revents: 0 };
         let mut unblocked: libc::sigset_t = unsafe { std::mem::zeroed() };
         unsafe {
             libc::sigemptyset(&mut unblocked);
             libc::ppoll(&mut pfd, 1, std::ptr::null(), &unblocked);
         }
     }
-    eprintln!("waytty-watchdog: waytty is gone; stopping the session");
-    if !runtime_dir.is_empty() {
-        unmount_fuse_under(Path::new(runtime_dir));
+    eprintln!("waytty-watchdog: waytty is done or gone; stopping whatever is left of the session");
+    if let Some(d) = &runtime_dir {
+        unmount_fuse_under(&d.path);
     }
     if let Some(fd) = cg_kill
         && unsafe { libc::write(fd.as_raw_fd(), b"1".as_ptr().cast(), 1) } == 1
@@ -891,11 +1174,12 @@ pub fn watchdog(args: Vec<OsString>) -> ! {
         }
     }
     let pgid = unsafe { libc::getpgrp() };
-    let tag = std::env::var(SESSION_TAG_VAR).ok();
+    let since = read_stat(std::process::id() as i32).map_or(0, |s| s.3);
     let mut procs = SCAN.lock().unwrap_or_else(|p| p.into_inner());
     for _ in 0..50 {
+        reap_all();
         let mut found = 0;
-        let scanned = scan_session(pgid, tag.as_deref(), &mut procs[..], |p| {
+        let scanned = scan_session(pgid, tag.as_deref(), since, &mut procs[..], |p| {
             unsafe { libc::kill(p, libc::SIGKILL) };
             found += 1;
         });
@@ -918,17 +1202,48 @@ pub fn watchdog(args: Vec<OsString>) -> ! {
     std::process::exit(137);
 }
 
-/// The watchdog's own cgroup's `cgroup.kill`, opened, if that cgroup is one
-/// waytty made for the session (`contain`): never a cgroup it merely runs in.
-fn own_cgroup_kill() -> Option<OwnedFd> {
+/// Variable `name` from the environment process `pid` started with.
+fn initial_env(pid: i32, name: &str) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let env = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
+    env.split(|&b| b == 0)
+        .find_map(|kv| kv.strip_prefix(name.as_bytes())?.strip_prefix(b"="))
+        .map(|v| PathBuf::from(OsStr::from_bytes(v)))
+}
+
+/// Whether `tag` is a session tag of waytty `pid` (see `session_tag`).
+fn tag_of(tag: &str, pid: i32) -> bool {
+    tag.split_once('-')
+        .is_some_and(|(p, t)| p == pid.to_string() && !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Whether `name` is the name of a cgroup waytty `pid` made for its session:
+/// a user scope `waytty-<pid>-<hex>.scope` or a delegated cgroup
+/// `waytty-session-<pid>` (see `contain`).
+fn session_cgroup_name(name: &str, pid: i32) -> bool {
+    if name == format!("waytty-session-{pid}") {
+        return true;
+    }
+    name.strip_prefix(&format!("waytty-{pid}-"))
+        .and_then(|s| s.strip_suffix(".scope"))
+        .is_some_and(|hex| !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// The watchdog's own cgroup's `cgroup.kill`, opened, if that cgroup is
+/// exactly `expected`, the one waytty `waytty` made for the session
+/// (`contain`): never a cgroup it merely runs in.
+fn own_cgroup_kill(expected: &[u8], waytty: i32) -> Option<OwnedFd> {
     let cg = cgroup_of("self")?;
     let name = cg.rsplit('/').next()?;
-    if !name.starts_with("waytty-") {
-        eprintln!("waytty-watchdog: not in a session cgroup ({cg})");
+    if cg.as_bytes() != expected || !session_cgroup_name(name, waytty) {
+        eprintln!(
+            "waytty-watchdog: not in the session's cgroup (in {cg}, expected {}); won't kill a cgroup",
+            String::from_utf8_lossy(expected)
+        );
         return None;
     }
     let path = cgroup2_mount()?.join(cg.trim_start_matches('/')).join("cgroup.kill");
-    match OpenOptions::new().write(true).custom_flags(libc::O_CLOEXEC).open(&path) {
+    match OpenOptions::new().write(true).custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW).open(&path) {
         Ok(f) => Some(f.into()),
         Err(e) => {
             eprintln!("waytty-watchdog: {}: {e}", path.display());
@@ -1028,6 +1343,9 @@ static CG_PROCS: AtomicI32 = AtomicI32::new(-1);
 static CG_EVENTS: AtomicI32 = AtomicI32::new(-1);
 /// A cgroup waytty made itself (in a delegated subtree), removed once empty.
 static CG_OWN_DIR: OnceLock<std::ffi::CString> = OnceLock::new();
+/// When the session started (its first process's start time, in clock
+/// ticks since boot): only processes started since can carry its tag.
+static SESSION_START: AtomicU64 = AtomicU64::new(0);
 
 /// Put the child (`pid`, still waiting at its `Gate`) in a cgroup of its
 /// own, so teardown can stop every process of the session with
@@ -1042,36 +1360,41 @@ static CG_OWN_DIR: OnceLock<std::ffi::CString> = OnceLock::new();
 ///    systemd's `user.delegate` mark), removed again after teardown.
 /// 3. Neither: teardown falls back to the process group and /proc.
 ///
-/// Returns whether the child is in a cgroup of its own.
-pub fn contain(pid: i32, name: &str) -> bool {
+/// Returns the child's cgroup (as in /proc/PID/cgroup) if it is one of its
+/// own. Also notes when the session started (see `SESSION_START`).
+pub fn contain(pid: i32, name: &str) -> Option<String> {
+    if let Ok((_, _, _, start)) = read_stat(pid) {
+        SESSION_START.store(start, Ordering::Relaxed);
+    }
     #[cfg(debug_assertions)]
     if DEBUG_NO_CGROUP.load(Ordering::Relaxed) {
         tracing::warn!("WAYTTY_DEBUG_NO_CGROUP=1: no cgroup for the session");
-        return false;
+        return None;
     }
     let Some(mount) = cgroup2_mount() else {
         tracing::warn!("no cgroup v2 mount; stopping the session through its process group and /proc");
-        return false;
+        return None;
     };
-    let scope = systemd_scope(pid, name, &mount);
-    let (how, dir) = match scope {
-        Ok(d) => ("systemd user scope", d),
+    let scope = systemd_scope(pid, name);
+    let (how, cg) = match scope {
+        Ok(cg) => ("systemd user scope", cg),
         Err(scope_err) => match delegated_cgroup(pid, &mount) {
-            Ok(d) => ("delegated cgroup", d),
+            Ok(cg) => ("delegated cgroup", cg),
             Err(e) => {
                 tracing::warn!(
                     "no cgroup for the session (user scope: {scope_err:#}; delegated cgroup: {e:#}); \
                      stopping it through its process group and /proc"
                 );
-                return false;
+                return None;
             }
         },
     };
+    let dir = mount.join(cg.trim_start_matches('/'));
     match open_cgroup(&dir) {
         Ok(()) => tracing::info!("session in {how} {}", dir.display()),
         Err(e) => tracing::warn!("session in {how} {}, but {e:#}; stopping it through its process group and /proc", dir.display()),
     }
-    true
+    Some(cg)
 }
 
 /// Where cgroup v2 is mounted (normally /sys/fs/cgroup).
@@ -1104,8 +1427,8 @@ fn dbus_escape(s: &[u8]) -> String {
 }
 
 /// Ask the systemd user manager for a transient scope holding `pid`; returns
-/// the scope's cgroup dir once `pid` is in it.
-fn systemd_scope(pid: i32, name: &str, mount: &Path) -> anyhow::Result<PathBuf> {
+/// the scope's cgroup once `pid` is in it.
+fn systemd_scope(pid: i32, name: &str) -> anyhow::Result<String> {
     use zbus::zvariant::Value;
     let addr = match std::env::var_os("DBUS_SESSION_BUS_ADDRESS").filter(|a| !a.is_empty()) {
         Some(a) => a.into_string().map_err(|_| anyhow::anyhow!("DBUS_SESSION_BUS_ADDRESS is not UTF-8"))?,
@@ -1145,7 +1468,7 @@ fn systemd_scope(pid: i32, name: &str, mount: &Path) -> anyhow::Result<PathBuf> 
         if let Some(cg) = cgroup_of(&pid_s)
             && cg.rsplit('/').next() == Some(unit.as_str())
         {
-            return Ok(mount.join(cg.trim_start_matches('/')));
+            return Ok(cg);
         }
         if Instant::now() > deadline {
             bail!("{unit} was created, but the session didn't move into it");
@@ -1155,8 +1478,9 @@ fn systemd_scope(pid: i32, name: &str, mount: &Path) -> anyhow::Result<PathBuf> 
 }
 
 /// Make a cgroup for the session under waytty's own, if that one is
-/// delegated (systemd's `Delegate=yes`), and move `pid` into it.
-fn delegated_cgroup(pid: i32, mount: &Path) -> anyhow::Result<PathBuf> {
+/// delegated (systemd's `Delegate=yes`), and move `pid` into it. Returns its
+/// cgroup.
+fn delegated_cgroup(pid: i32, mount: &Path) -> anyhow::Result<String> {
     let own = cgroup_of("self").context("reading /proc/self/cgroup")?;
     let dir = mount.join(own.trim_start_matches('/'));
     let c_dir = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes())?;
@@ -1175,7 +1499,7 @@ fn delegated_cgroup(pid: i32, mount: &Path) -> anyhow::Result<PathBuf> {
         return Err(e).with_context(|| format!("moving the session into {}", sub.display()));
     }
     let _ = CG_OWN_DIR.set(std::ffi::CString::new(sub.as_os_str().as_encoded_bytes())?);
-    Ok(sub)
+    Ok(format!("{}/waytty-session-{}", own.trim_end_matches('/'), std::process::id()))
 }
 
 /// Open the cgroup files teardown uses (see `CG_KILL`).
@@ -1219,16 +1543,20 @@ fn cg_populated(events: i32) -> Option<bool> {
 }
 
 /// Send `sig` (0: none) to every process listed in the `cgroup.procs` open
-/// as `procs`; returns how many there were. Allocation-free.
-fn cg_signal(procs: i32, sig: i32) -> Option<usize> {
+/// as `procs` but `spare` (0: none); returns how many there were, and
+/// whether `spare` was listed. Allocation-free.
+fn cg_signal(procs: i32, sig: i32, spare: i32) -> Option<(usize, bool)> {
     if unsafe { libc::lseek(procs, 0, libc::SEEK_SET) } < 0 {
         return None;
     }
     let me = std::process::id() as i64;
     let mut count = 0;
+    let mut spared = false;
     let mut num: Option<i64> = None;
     let mut handle = |pid: i64| {
-        if pid > 0 && pid != me && pid <= i32::MAX as i64 {
+        if spare > 0 && pid == spare as i64 {
+            spared = true;
+        } else if pid > 0 && pid != me && pid <= i32::MAX as i64 {
             if sig != 0 {
                 unsafe { libc::kill(pid as i32, sig) };
             }
@@ -1255,7 +1583,7 @@ fn cg_signal(procs: i32, sig: i32) -> Option<usize> {
     if let Some(pid) = num {
         handle(pid);
     }
-    Some(count)
+    Some((count, spared))
 }
 
 /// A process seen in /proc.
@@ -1297,12 +1625,23 @@ fn proc_path<'a>(buf: &'a mut [u8; 64], pid: i32, file: &[u8]) -> &'a std::ffi::
     std::ffi::CStr::from_bytes_with_nul(&buf[..=len]).unwrap_or(c"/proc/0/stat")
 }
 
-/// Why a /proc read failed: the process is gone (or not ours to read), or
-/// the read itself failed (no file descriptors left, say), so the scan
-/// can't be trusted.
+/// Why a /proc read failed: the process is gone, or not ours to read (a
+/// non-dumpable one, say: that tells nothing about it), or the read itself
+/// failed (no file descriptors left, say), so the scan can't be trusted.
 enum ReadError {
     Gone,
+    Denied,
     Failed,
+}
+
+impl ReadError {
+    fn from_errno() -> ReadError {
+        match std::io::Error::last_os_error().raw_os_error() {
+            Some(libc::ENOENT | libc::ESRCH) => ReadError::Gone,
+            Some(libc::EACCES | libc::EPERM) => ReadError::Denied,
+            _ => ReadError::Failed,
+        }
+    }
 }
 
 /// Open `/proc/<pid>/<file>` read-only.
@@ -1310,21 +1649,20 @@ fn open_proc(pid: i32, file: &[u8]) -> Result<i32, ReadError> {
     let mut path = [0u8; 64];
     let path = proc_path(&mut path, pid, file);
     let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
-    if fd >= 0 {
-        return Ok(fd);
-    }
-    match std::io::Error::last_os_error().raw_os_error() {
-        Some(libc::ENOENT | libc::ESRCH | libc::EACCES | libc::EPERM) => Err(ReadError::Gone),
-        _ => Err(ReadError::Failed),
-    }
+    if fd >= 0 { Ok(fd) } else { Err(ReadError::from_errno()) }
 }
 
-/// Read up to `buf.len()` bytes of `/proc/<pid>/stat`: (state, ppid, pgrp).
-fn read_stat(pid: i32) -> Result<(u8, i32, i32), ReadError> {
-    let fd = open_proc(pid, b"stat")?;
-    // pid (comm) state ppid pgrp ...: comm is at most 16 bytes, but may
-    // contain spaces and parens.
-    let mut buf = [0u8; 256];
+/// `/proc/<pid>/stat`: (state, ppid, pgrp, start time in clock ticks since
+/// boot).
+fn read_stat(pid: i32) -> Result<(u8, i32, i32, u64), ReadError> {
+    // Never denied: a process that isn't readable is not one we can stop.
+    let fd = open_proc(pid, b"stat").map_err(|e| match e {
+        ReadError::Denied => ReadError::Gone,
+        e => e,
+    })?;
+    // pid (comm) state ppid pgrp ... starttime (field 22): comm is at most
+    // 16 bytes, but may contain spaces and parens.
+    let mut buf = [0u8; 512];
     let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
     unsafe { libc::close(fd) };
     // A process that exits while we read it gives an empty read or ESRCH.
@@ -1333,8 +1671,12 @@ fn read_stat(pid: i32) -> Result<(u8, i32, i32), ReadError> {
         let rest = &buf[buf.iter().rposition(|&b| b == b')')? + 1..];
         let mut fields = rest.split(|&b| b == b' ').filter(|f| !f.is_empty());
         let state = *fields.next()?.first()?;
-        let num = |f: Option<&[u8]>| -> Option<i32> { std::str::from_utf8(f?).ok()?.parse().ok() };
-        Some((state, num(fields.next())?, num(fields.next())?))
+        let num = |f: Option<&[u8]>| -> Option<i64> { std::str::from_utf8(f?).ok()?.parse().ok() };
+        let ppid = i32::try_from(num(fields.next())?).ok()?;
+        let pgrp = i32::try_from(num(fields.next())?).ok()?;
+        // Fields 6 to 21, then the start time.
+        let start = u64::try_from(num(fields.nth(16))?).ok()?;
+        Some((state, ppid, pgrp, start))
     };
     parse().ok_or(ReadError::Gone)
 }
@@ -1353,8 +1695,12 @@ fn environ_contains(pid: i32, needle: &[u8]) -> Result<bool, ReadError> {
                 continue;
             }
             // Not knowing is not "not found".
+            let e = match ReadError::from_errno() {
+                ReadError::Gone => ReadError::Failed,
+                e => e,
+            };
             unsafe { libc::close(fd) };
-            return Err(ReadError::Failed);
+            return Err(e);
         }
         if n == 0 {
             break;
@@ -1371,6 +1717,25 @@ fn environ_contains(pid: i32, needle: &[u8]) -> Result<bool, ReadError> {
     }
     unsafe { libc::close(fd) };
     Ok(found)
+}
+
+/// Whether process `pid` runs as us (any of its real, effective, saved or
+/// filesystem uids is ours): if its environment can't be read, it may still
+/// be part of the session. Allocation-free.
+fn runs_as_us(pid: i32) -> bool {
+    let Ok(fd) = open_proc(pid, b"status") else { return false };
+    let mut buf = [0u8; 2048];
+    let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+    unsafe { libc::close(fd) };
+    let Ok(n) = usize::try_from(n) else { return false };
+    let key = b"\nUid:";
+    let Some(at) = buf[..n].windows(key.len()).position(|w| w == key) else { return false };
+    let line = &buf[at + key.len()..n];
+    let line = &line[..line.iter().position(|&b| b == b'\n').unwrap_or(line.len())];
+    let uid = unsafe { libc::getuid() };
+    line.split(|b| b.is_ascii_whitespace())
+        .filter(|f| !f.is_empty())
+        .any(|f| std::str::from_utf8(f).ok().and_then(|f| f.parse::<u32>().ok()) == Some(uid))
 }
 
 /// A /proc directory entry's name as a pid.
@@ -1424,8 +1789,13 @@ pub fn init_teardown() {
 /// were filled in and whether the scan is complete, or `None` if /proc
 /// couldn't be read (then nothing is known about the session, not even that
 /// it is empty). Members are the child's process group, processes carrying
-/// this run's session tag, and every descendant of those and of waytty
-/// (orphans reparent to waytty, the subreaper).
+/// this run's session tag, and every descendant of those and of the caller
+/// (orphans reparent to the watchdog, a subreaper, or to waytty, another
+/// one, if the watchdog is gone).
+///
+/// Only processes started at `since` (clock ticks since boot) or later can
+/// carry the tag. One of those running as us whose environment can't be
+/// read (a non-dumpable one) may be a member: the scan is then incomplete.
 ///
 /// Every /proc entry is looked at. When `procs` is full, direct members
 /// (group, tag, waytty's children) found after that go to `overflow`
@@ -1435,7 +1805,7 @@ pub fn init_teardown() {
 ///
 /// Allocation-free: /proc is read with `getdents64` into a stack buffer,
 /// and each process's `stat` and `environ` into stack buffers.
-fn scan_session(pgid: i32, tag: Option<&str>, procs: &mut [Proc], mut overflow: impl FnMut(i32)) -> Option<(usize, bool)> {
+fn scan_session(pgid: i32, tag: Option<&str>, since: u64, procs: &mut [Proc], mut overflow: impl FnMut(i32)) -> Option<(usize, bool)> {
     #[cfg(debug_assertions)]
     if DEBUG_SCAN_FAIL.load(Ordering::Relaxed) {
         return None;
@@ -1489,9 +1859,9 @@ fn scan_session(pgid: i32, tag: Option<&str>, procs: &mut [Proc], mut overflow: 
             if pid == me {
                 continue;
             }
-            let (state, ppid, pgrp) = match read_stat(pid) {
+            let (state, ppid, pgrp, start) = match read_stat(pid) {
                 Ok(s) => s,
-                Err(ReadError::Gone) => continue,
+                Err(ReadError::Gone | ReadError::Denied) => continue,
                 Err(ReadError::Failed) => {
                     break 'read false;
                 }
@@ -1501,12 +1871,19 @@ fn scan_session(pgid: i32, tag: Option<&str>, procs: &mut [Proc], mut overflow: 
             }
             let member = if pgrp == pgid || ppid == me {
                 true
-            } else if needle.is_empty() {
+            } else if needle.is_empty() || start < since {
                 false
             } else {
                 match environ_contains(pid, needle) {
                     Ok(found) => found,
                     Err(ReadError::Gone) => false,
+                    Err(ReadError::Denied) => {
+                        // Unknown, not "not a member".
+                        if runs_as_us(pid) {
+                            complete = false;
+                        }
+                        false
+                    }
                     Err(ReadError::Failed) => {
                         break 'read false;
                     }
@@ -1575,34 +1952,41 @@ struct Left {
 
 /// Send `sig` (0: only look) to the session: every process in its cgroup
 /// (SIGKILL through `cgroup.kill`), the members a /proc scan finds (if
-/// `procs` is given) and the child's process group.
-fn signal_session(pgid: i32, sig: i32, procs: Option<&mut [Proc]>) -> Left {
+/// `procs` is given) and the child's process group. `spare` (0: none), the
+/// watchdog, is neither counted nor signalled on its own (only through the
+/// process group or `cgroup.kill`), and while it is there an empty list
+/// counts as empty even if a cgroup below has processes: those go with the
+/// watchdog's `cgroup.kill` (see `stop_session`).
+fn signal_session(pgid: i32, sig: i32, procs: Option<&mut [Proc]>, spare: i32) -> Left {
     reap_all();
     let mut left = Left { found: 0, known: false };
     if let (Some(list), Some(events)) = (cg_fd(&CG_PROCS), cg_fd(&CG_EVENTS)) {
-        let listed = cg_signal(list, if sig == libc::SIGKILL { 0 } else { sig });
+        let listed = cg_signal(list, if sig == libc::SIGKILL { 0 } else { sig }, spare);
         if sig == libc::SIGKILL
             && let Some(kill) = cg_fd(&CG_KILL)
         {
             unsafe { libc::write(kill, b"1".as_ptr().cast(), 1) };
         }
-        if let (Some(n), Some(populated)) = (listed, cg_populated(events)) {
+        if let (Some((n, spared)), Some(populated)) = (listed, cg_populated(events)) {
             // Processes in a cgroup below it aren't listed, but count.
-            left.found += n.max(populated as usize);
+            left.found += if spared { n } else { n.max(populated as usize) };
             left.known = true;
         }
     }
     if let Some(procs) = procs {
         let tag = SESSION_TAG.get().map(String::as_str);
+        let since = SESSION_START.load(Ordering::Relaxed);
         let mut extra = 0;
-        let scanned = scan_session(pgid, tag, procs, |pid| {
-            if sig != 0 {
-                unsafe { libc::kill(pid, sig) };
+        let scanned = scan_session(pgid, tag, since, procs, |pid| {
+            if pid != spare {
+                if sig != 0 {
+                    unsafe { libc::kill(pid, sig) };
+                }
+                extra += 1;
             }
-            extra += 1;
         });
         if let Some((n, complete)) = scanned {
-            for p in procs[..n].iter().filter(|p| p.member) {
+            for p in procs[..n].iter().filter(|p| p.member && p.pid != spare) {
                 if sig != 0 {
                     unsafe { libc::kill(p.pid, sig) };
                 }
@@ -1618,9 +2002,25 @@ fn signal_session(pgid: i32, sig: i32, procs: Option<&mut [Proc]>) -> Left {
     left
 }
 
-/// Stop the child's whole session: SIGTERM, then SIGKILL whatever is left
-/// after `grace`, then wait up to two more seconds. Returns how many
-/// processes needed SIGKILL.
+/// Close waytty's end of the link to the watchdog (see `LINK`): the
+/// watchdog then stops whatever is left of the session, itself included.
+fn close_link() {
+    let fd = LINK.swap(-1, Ordering::Relaxed);
+    if fd >= 0 {
+        unsafe { libc::close(fd) };
+    }
+}
+
+/// Stop the child's whole session: SIGTERM, then whatever is left after
+/// `grace` is killed, then wait up to two more seconds. Returns how many
+/// processes were still there after `grace`.
+///
+/// The child, `pgid`, is the watchdog (see `watchdog`). It stays until the
+/// end: waytty closes its link to it only once the rest of the session has
+/// exited or `grace` is over, and the watchdog then kills whatever is left
+/// (and itself). So if waytty dies at any point of its teardown, the
+/// watchdog still stops the session. Should the watchdog be gone too, or
+/// not manage, waytty sends SIGKILL itself.
 ///
 /// With a cgroup (see `contain`), the cgroup is the session: every process
 /// in it gets the signals, SIGKILL through `cgroup.kill`, and it being empty
@@ -1636,6 +2036,7 @@ fn signal_session(pgid: i32, sig: i32, procs: Option<&mut [Proc]>) -> Left {
 /// the cgroup and the process group are signalled.
 pub fn terminate_session(pgid: i32, grace: Duration) -> usize {
     if pgid <= 0 {
+        close_link();
         return 0;
     }
     let killed = match SCAN.try_lock() {
@@ -1651,26 +2052,37 @@ pub fn terminate_session(pgid: i32, grace: Duration) -> usize {
 }
 
 fn stop_session(pgid: i32, grace: Duration, mut procs: Option<&mut [Proc]>) -> usize {
-    let mut round = |sig: i32| signal_session(pgid, sig, procs.as_deref_mut());
-    let done = |l: &Left| l.known && l.found == 0;
-    if done(&round(libc::SIGTERM)) {
-        return 0;
+    fn done(l: &Left) -> bool {
+        l.known && l.found == 0
     }
-    let deadline = Instant::now() + grace;
-    while Instant::now() < deadline {
+    /// Look until `done` or `time` is over; returns the last look.
+    fn wait(round: &mut impl FnMut(i32, i32) -> Left, spare: i32, time: Duration, step: Duration) -> Left {
+        let deadline = Instant::now() + time;
+        loop {
+            let l = round(0, spare);
+            if done(&l) || Instant::now() >= deadline {
+                break l;
+            }
+            std::thread::sleep(step);
+        }
+    }
+    let mut round = |sig: i32, spare: i32| signal_session(pgid, sig, procs.as_deref_mut(), spare);
+    // Everything but the watchdog.
+    let mut killed = 0;
+    if !done(&round(libc::SIGTERM, pgid)) {
         std::thread::sleep(Duration::from_millis(50));
-        if done(&round(0)) {
-            return 0;
+        let left = wait(&mut round, pgid, grace, Duration::from_millis(50));
+        if !done(&left) {
+            killed = left.found.max(1);
         }
     }
-    let killed = round(libc::SIGKILL).found;
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(20));
-        if done(&round(0)) {
-            break;
-        }
+    // The watchdog kills whatever is left, then itself.
+    close_link();
+    if done(&wait(&mut round, 0, Duration::from_secs(2), Duration::from_millis(20))) {
+        return killed;
     }
+    round(libc::SIGKILL, 0);
+    wait(&mut round, 0, Duration::from_secs(2), Duration::from_millis(20));
     killed
 }
 
@@ -1753,7 +2165,7 @@ mod scan_tests {
         let grandchild: i32 = line.trim().parse().unwrap();
         let pgid = child.id() as i32;
         let mut procs = vec![Proc { pid: 0, ppid: 0, member: false }; MAX_PROCS];
-        let (n, complete) = scan_session(pgid, None, &mut procs, |_| {}).expect("scan");
+        let (n, complete) = scan_session(pgid, None, 0, &mut procs, |_| {}).expect("scan");
         assert!(complete);
         let member = |pid: i32| procs[..n].iter().any(|p| p.pid == pid && p.member);
         let (sh_found, sleep_found) = (member(pgid), member(grandchild));
@@ -1786,7 +2198,7 @@ mod teardown_tests {
         let pgid = child.id() as i32;
         // No room at all: everything overflows.
         let mut overflowed = Vec::new();
-        let r = scan_session(pgid, None, &mut [], |pid| overflowed.push(pid));
+        let r = scan_session(pgid, None, 0, &mut [], |pid| overflowed.push(pid));
         unsafe { libc::kill(pgid, libc::SIGKILL) };
         let _ = child.wait();
         assert_eq!(r, Some((0, false)), "incomplete, not empty");
@@ -1802,8 +2214,10 @@ mod teardown_tests {
         let procs = File::open(tmp.join("procs")).unwrap();
         let events = File::open(tmp.join("events")).unwrap();
         // Twice: the fd is rewound.
-        assert_eq!(cg_signal(procs.as_raw_fd(), 0), Some(2));
-        assert_eq!(cg_signal(procs.as_raw_fd(), 0), Some(2));
+        assert_eq!(cg_signal(procs.as_raw_fd(), 0, 0), Some((2, false)));
+        assert_eq!(cg_signal(procs.as_raw_fd(), 0, 0), Some((2, false)));
+        // The watchdog isn't counted.
+        assert_eq!(cg_signal(procs.as_raw_fd(), 0, 4000001), Some((1, true)));
         assert_eq!(cg_populated(events.as_raw_fd()), Some(true));
         std::fs::write(tmp.join("events"), "populated 0\nfrozen 0\n").unwrap();
         assert_eq!(cg_populated(events.as_raw_fd()), Some(false));
@@ -1814,6 +2228,51 @@ mod teardown_tests {
 #[cfg(test)]
 mod runtime_dir_tests {
     use super::*;
+
+    #[test]
+    fn checks_session_dirs() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = std::env::temp_dir().join(format!("waytty-check-test-{}", std::process::id()));
+        let rt = tmp.join("rt");
+        std::fs::create_dir_all(&rt).unwrap();
+        std::fs::set_permissions(&rt, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let ok = rt.join("waytty-session-42");
+        DirBuilder::new().mode(0o700).create(&ok).unwrap();
+        let d = check_session_dir(&ok, Some(&rt), Some(42)).expect("a good one");
+        assert_eq!(d.pid, 42);
+        assert_eq!(d.path, std::fs::canonicalize(&ok).unwrap());
+        // Through a symlinked runtime dir: canonical.
+        std::os::unix::fs::symlink(&rt, tmp.join("link")).unwrap();
+        let d = check_session_dir(&tmp.join("link/waytty-session-42"), Some(&tmp.join("link")), None).unwrap();
+        assert_eq!(d.path, std::fs::canonicalize(&ok).unwrap());
+        assert!(check_session_dir(&ok, Some(&rt), Some(43)).is_err(), "another waytty's");
+        assert!(check_session_dir(&ok, Some(&tmp), None).is_err(), "not in the runtime dir");
+        assert!(check_session_dir(&ok, None, None).is_err(), "no runtime dir");
+        std::fs::set_permissions(&ok, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(check_session_dir(&ok, Some(&rt), None).is_err(), "mode 0755");
+        let bad = rt.join("waytty-session-4x");
+        DirBuilder::new().mode(0o700).create(&bad).unwrap();
+        assert!(check_session_dir(&bad, Some(&rt), None).is_err(), "bad name");
+        std::os::unix::fs::symlink(&ok, rt.join("waytty-session-44")).unwrap();
+        assert!(check_session_dir(&rt.join("waytty-session-44"), Some(&rt), None).is_err(), "a symlink");
+        std::fs::set_permissions(&rt, std::fs::Permissions::from_mode(0o777)).unwrap();
+        std::fs::set_permissions(&ok, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(check_session_dir(&ok, Some(&rt), None).is_err(), "anyone can write to the runtime dir");
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn checks_watchdog_names() {
+        assert!(session_cgroup_name("waytty-12-1c1c9dd9.scope", 12));
+        assert!(session_cgroup_name("waytty-session-12", 12));
+        assert!(!session_cgroup_name("waytty-13-1c1c9dd9.scope", 12));
+        assert!(!session_cgroup_name("waytty-12-.scope", 12));
+        assert!(!session_cgroup_name("waytty-12-xyz.scope", 12));
+        assert!(!session_cgroup_name("waytty-other.scope", 12));
+        assert!(tag_of("12-1764344000123456789", 12));
+        assert!(!tag_of("13-1764344000123456789", 12));
+        assert!(!tag_of("12-", 12));
+    }
 
     fn reg(path: &Path) -> RuntimeDir {
         use std::os::unix::fs::MetadataExt;
@@ -1872,7 +2331,38 @@ mod runtime_dir_tests {
 
 #[cfg(test)]
 mod mountinfo_tests {
-    use super::unescape_mountinfo;
+    use super::*;
+
+    #[test]
+    fn finds_mounts_under_a_dir() {
+        let info = "22 1 0:21 / /run/user/1000 rw - tmpfs tmpfs rw\n\
+                    90 22 0:60 / /run/user/1000/waytty-session-7/doc rw - fuse.portal portal rw\n\
+                    91 22 0:61 / /run/user/1000/waytty-session-70 rw - tmpfs none rw\n\
+                    92 22 0:62 / /run/user/1000/waytty-session-7/a\\040b rw - tmpfs none rw\n";
+        let dir = Path::new("/run/user/1000/waytty-session-7");
+        assert_eq!(
+            mounts_under(info, dir),
+            [PathBuf::from("/run/user/1000/waytty-session-7/doc"), PathBuf::from("/run/user/1000/waytty-session-7/a b")]
+        );
+    }
+
+    #[test]
+    fn clear_dir_leaves_mounts_alone() {
+        // A fake mountinfo: `keep/mnt` stands for a mount point.
+        let tmp = std::env::temp_dir().join(format!("waytty-clear-test-{}", std::process::id()));
+        std::fs::create_dir_all(tmp.join("keep/mnt/inside")).unwrap();
+        std::fs::write(tmp.join("keep/mnt/inside/file"), "x").unwrap();
+        std::fs::write(tmp.join("keep/sibling"), "x").unwrap();
+        std::fs::create_dir_all(tmp.join("gone/deep")).unwrap();
+        std::fs::write(tmp.join("gone/deep/file"), "x").unwrap();
+        let canon = std::fs::canonicalize(&tmp).unwrap();
+        let fd = File::open(&tmp).unwrap();
+        let r = clear_dir(fd.as_raw_fd(), &canon, &[canon.join("keep/mnt")]);
+        assert!(r.is_err(), "not emptied");
+        assert!(tmp.join("keep/mnt/inside/file").exists(), "the mount is untouched");
+        assert!(!tmp.join("keep/sibling").exists() && !tmp.join("gone").exists(), "the rest is gone");
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
 
     #[test]
     fn decodes_octal_escapes() {

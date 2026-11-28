@@ -163,8 +163,10 @@ fn reap_children(core: &mut Core) {
             } else {
                 1
             };
-            tracing::info!("child exited with {code}");
-            core.exit_code = Some(code);
+            // The watchdog reports the command's exit and stays (see
+            // `session::watchdog`): it exiting first means it was killed.
+            tracing::warn!("waytty's watchdog exited with {code}");
+            core.exit_code.get_or_insert(code);
             core.loop_signal.stop();
         }
     }
@@ -251,9 +253,30 @@ pub fn run<G: Guest>(
     g.core().child_pid = Some(pgid);
     tty::CHILD_PGID.store(pgid, Ordering::Relaxed);
     // The watchdog waits at the gate until it is in its cgroup.
-    let contained = session::contain(pgid, &gate.name);
+    let cgroup = session::contain(pgid, &gate.name);
     tracing::info!(pid = pgid, "spawned {} (under waytty's watchdog)", gate.name);
-    gate.open(contained);
+    let name = gate.name.clone();
+    let link = gate.open(cgroup.as_deref());
+    // The watchdog reports the command's exit here.
+    let link_token = handle
+        .insert_source(Generic::new(link, Interest::READ, CMode::Level), move |_, link, g: &mut G| {
+            let core = g.core();
+            Ok(match session::link_event(link) {
+                session::LinkEvent::Exited(code) => {
+                    tracing::info!("{name} exited with {code}");
+                    core.exit_code = Some(code);
+                    core.loop_signal.stop();
+                    PostAction::Remove
+                }
+                session::LinkEvent::Closed => {
+                    tracing::warn!("lost the link to waytty's watchdog");
+                    core.quit();
+                    PostAction::Remove
+                }
+                session::LinkEvent::None => PostAction::Continue,
+            })
+        })
+        .map_err(|e| anyhow::anyhow!("insert watchdog link source: {e}"))?;
     crate::profile::mark("child_spawned");
     g.started();
 
@@ -316,6 +339,8 @@ pub fn run<G: Guest>(
     tty::restore_terminal();
 
     g.shutdown();
+    // Before teardown closes the link.
+    handle.remove(link_token);
     // Stop the whole session, also when the child itself already exited:
     // desktops leave dozens of helpers behind.
     // The panic hook does the same if it finds CHILD_PGID still set.

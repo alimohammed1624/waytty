@@ -300,7 +300,7 @@ fn run(cli: Cli, update_note: Option<String>, cleanup: &mut Cleanup) -> anyhow::
     notes.extend(launch_notes);
     cleanup.private_runtime = session::ensure_runtime_dir()?;
     if isolate && desktop != Some(Desktop::Gnome) {
-        let rt = session::child_runtime_dir("waytty-session")?;
+        let rt = session::child_runtime_dir()?;
         launch.env.push(("XDG_RUNTIME_DIR".into(), rt.clone().into_os_string()));
         cleanup.child_runtime = Some(rt);
     }
@@ -330,6 +330,8 @@ fn run(cli: Cli, update_note: Option<String>, cleanup: &mut Cleanup) -> anyhow::
     if !isolate {
         tracing::warn!("--no-isolate: the nested session uses your real XDG config/data/state/cache dirs");
     }
+    // What runs killed before they could clean up left behind.
+    session::sweep_stale_session_dirs();
     session::become_subreaper();
 
     let gnome_opts = gnome::Options {
