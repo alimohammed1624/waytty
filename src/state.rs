@@ -1,0 +1,239 @@
+//! Compositor state: the Smithay protocol states, the window space and the
+//! terminal backend, all in one struct driven by a calloop event loop.
+
+use std::collections::HashSet;
+use std::ffi::OsString;
+use std::sync::Arc;
+use std::time::Instant;
+
+use smithay::{
+    desktop::{PopupManager, Space, Window, WindowSurfaceType},
+    input::{Seat, SeatState, keyboard::XkbConfig, pointer::CursorImageStatus},
+    output::{Mode, Output, PhysicalProperties, Scale, Subpixel},
+    reexports::{
+        calloop::{Interest, LoopHandle, LoopSignal, Mode as CMode, PostAction, generic::Generic},
+        wayland_server::{
+            Display, DisplayHandle,
+            backend::{ClientData, ClientId, DisconnectReason},
+            protocol::wl_surface::WlSurface,
+        },
+    },
+    utils::{Clock, Logical, Monotonic, Point, Size, Transform},
+    wayland::{
+        compositor::{CompositorClientState, CompositorState},
+        cursor_shape::CursorShapeManagerState,
+        output::OutputManagerState,
+        pointer_constraints::PointerConstraintsState,
+        pointer_gestures::PointerGesturesState,
+        presentation::PresentationState,
+        relative_pointer::RelativePointerManagerState,
+        selection::{data_device::DataDeviceState, primary_selection::PrimarySelectionState},
+        shell::xdg::{XdgShellState, decoration::XdgDecorationState},
+        shm::ShmState,
+        socket::ListeningSocketSource,
+        viewporter::ViewporterState,
+    },
+};
+
+use crate::backend::TermBackend;
+
+#[allow(dead_code)] // protocol states are kept alive here; some are never read
+pub struct State {
+    pub start_time: Instant,
+    pub clock: Clock<Monotonic>,
+    pub socket_name: OsString,
+    pub display_handle: DisplayHandle,
+    pub loop_handle: LoopHandle<'static, State>,
+    pub loop_signal: LoopSignal,
+
+    pub space: Space<Window>,
+    pub popups: PopupManager,
+    pub output: Output,
+
+    pub compositor_state: CompositorState,
+    pub xdg_shell_state: XdgShellState,
+    pub xdg_decoration_state: XdgDecorationState,
+    pub shm_state: ShmState,
+    pub output_manager_state: OutputManagerState,
+    pub seat_state: SeatState<State>,
+    pub data_device_state: DataDeviceState,
+    pub primary_selection_state: PrimarySelectionState,
+    pub viewporter_state: ViewporterState,
+    pub presentation_state: PresentationState,
+    pub relative_pointer_state: RelativePointerManagerState,
+    pub pointer_constraints_state: PointerConstraintsState,
+    pub pointer_gestures_state: PointerGesturesState,
+    pub cursor_shape_state: CursorShapeManagerState,
+
+    pub seat: Seat<State>,
+    pub cursor_status: CursorImageStatus,
+
+    /// evdev keycodes currently held down (as seen by clients).
+    pub pressed_keys: HashSet<u32>,
+    pub term: TermBackend,
+    pub child_pid: Option<i32>,
+    pub exit_code: Option<i32>,
+    pub quit_requested: bool,
+}
+
+pub struct Options {
+    pub xkb_layout: String,
+    pub xkb_variant: String,
+    pub xkb_options: Option<String>,
+    pub repeat_delay: i32,
+    pub repeat_rate: i32,
+}
+
+impl State {
+    pub fn new(
+        display: Display<State>,
+        loop_handle: LoopHandle<'static, State>,
+        loop_signal: LoopSignal,
+        term: TermBackend,
+        opts: &Options,
+    ) -> anyhow::Result<State> {
+        let dh = display.handle();
+
+        let compositor_state = CompositorState::new::<Self>(&dh);
+        let xdg_shell_state = XdgShellState::new::<Self>(&dh);
+        let xdg_decoration_state = XdgDecorationState::new::<Self>(&dh);
+        let shm_state = ShmState::new::<Self>(&dh, vec![]);
+        let output_manager_state = OutputManagerState::new_with_xdg_output::<Self>(&dh);
+        let data_device_state = DataDeviceState::new::<Self>(&dh);
+        let primary_selection_state = PrimarySelectionState::new::<Self>(&dh);
+        let viewporter_state = ViewporterState::new::<Self>(&dh);
+        let clock = Clock::<Monotonic>::new();
+        let presentation_state = PresentationState::new::<Self>(&dh, clock.id() as u32);
+        let relative_pointer_state = RelativePointerManagerState::new::<Self>(&dh);
+        let pointer_constraints_state = PointerConstraintsState::new::<Self>(&dh);
+        let pointer_gestures_state = PointerGesturesState::new::<Self>(&dh);
+        let cursor_shape_state = CursorShapeManagerState::new::<Self>(&dh);
+
+        let mut seat_state = SeatState::new();
+        let mut seat: Seat<Self> = seat_state.new_wl_seat(&dh, "seat0");
+        seat.add_keyboard(
+            XkbConfig {
+                layout: &opts.xkb_layout,
+                variant: &opts.xkb_variant,
+                options: opts.xkb_options.clone(),
+                ..Default::default()
+            },
+            opts.repeat_delay,
+            opts.repeat_rate,
+        )
+        .map_err(|e| anyhow::anyhow!("failed to set up keyboard: {e:?}"))?;
+        seat.add_pointer();
+
+        let (w, h) = term.size;
+        let output = Output::new(
+            "waytty-0".to_string(),
+            PhysicalProperties {
+                // assume ~96 dpi
+                size: ((w as f64 * 25.4 / 96.0) as i32, (h as f64 * 25.4 / 96.0) as i32).into(),
+                subpixel: Subpixel::Unknown,
+                make: "waytty".into(),
+                model: "kitty graphics terminal".into(),
+            },
+        );
+        let _global = output.create_global::<Self>(&dh);
+        let mode = Mode { size: (w as i32, h as i32).into(), refresh: term.refresh_mhz() };
+        output.change_current_state(
+            Some(mode),
+            Some(Transform::Normal),
+            Some(Scale::Integer(1)),
+            Some((0, 0).into()),
+        );
+        output.set_preferred(mode);
+        let mut space = Space::default();
+        space.map_output(&output, (0, 0));
+
+        let socket_name = init_wayland_listener(display, &loop_handle)?;
+
+        Ok(State {
+            start_time: Instant::now(),
+            clock,
+            socket_name,
+            display_handle: dh,
+            loop_handle,
+            loop_signal,
+            space,
+            popups: PopupManager::default(),
+            output,
+            compositor_state,
+            xdg_shell_state,
+            xdg_decoration_state,
+            shm_state,
+            output_manager_state,
+            seat_state,
+            data_device_state,
+            primary_selection_state,
+            viewporter_state,
+            presentation_state,
+            relative_pointer_state,
+            pointer_constraints_state,
+            pointer_gestures_state,
+            cursor_shape_state,
+            seat,
+            cursor_status: CursorImageStatus::default_named(),
+            pressed_keys: HashSet::new(),
+            term,
+            child_pid: None,
+            exit_code: None,
+            quit_requested: false,
+        })
+    }
+
+    pub fn output_size(&self) -> Size<i32, Logical> {
+        (self.term.size.0 as i32, self.term.size.1 as i32).into()
+    }
+
+    pub fn surface_under(&self, pos: Point<f64, Logical>) -> Option<(WlSurface, Point<f64, Logical>)> {
+        self.space.element_under(pos).and_then(|(window, location)| {
+            window
+                .surface_under(pos - location.to_f64(), WindowSurfaceType::ALL)
+                .map(|(s, p)| (s, (p + location).to_f64()))
+        })
+    }
+
+    pub fn now_ms(&self) -> u32 {
+        self.start_time.elapsed().as_millis() as u32
+    }
+}
+
+fn init_wayland_listener(
+    display: Display<State>,
+    handle: &LoopHandle<'static, State>,
+) -> anyhow::Result<OsString> {
+    let listening_socket = ListeningSocketSource::new_auto()?;
+    let socket_name = listening_socket.socket_name().to_os_string();
+    handle
+        .insert_source(listening_socket, |client_stream, _, state| {
+            if let Err(e) = state
+                .display_handle
+                .insert_client(client_stream, Arc::new(ClientState::default()))
+            {
+                tracing::warn!("failed to insert client: {e}");
+            }
+        })
+        .map_err(|e| anyhow::anyhow!("failed to init wayland socket source: {e}"))?;
+    handle
+        .insert_source(Generic::new(display, Interest::READ, CMode::Level), |_, display, state| {
+            // Safety: we don't drop the display
+            unsafe {
+                display.get_mut().dispatch_clients(state).unwrap();
+            }
+            Ok(PostAction::Continue)
+        })
+        .map_err(|e| anyhow::anyhow!("failed to init display source: {e}"))?;
+    Ok(socket_name)
+}
+
+#[derive(Default)]
+pub struct ClientState {
+    pub compositor_state: CompositorClientState,
+}
+
+impl ClientData for ClientState {
+    fn initialized(&self, _client_id: ClientId) {}
+    fn disconnected(&self, _client_id: ClientId, _reason: DisconnectReason) {}
+}
