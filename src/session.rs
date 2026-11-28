@@ -161,6 +161,89 @@ pub fn private_dir(dir: &Path) -> anyhow::Result<()> {
         .with_context(|| format!("creating {}", dir.display()))
 }
 
+/// The XDG user dirs and their defaults (`xdg-user-dirs`), and whether an
+/// isolated session gets a private one. Desktops write into the desktop,
+/// templates and public dirs on their own (Plasma's `Desktop/.directory`);
+/// the others hold the user's files, which the session should see.
+const USER_DIRS: &[(&str, &str, bool)] = &[
+    ("DESKTOP", "Desktop", true),
+    ("TEMPLATES", "Templates", true),
+    ("PUBLICSHARE", "Public", true),
+    ("DOCUMENTS", "Documents", false),
+    ("DOWNLOAD", "Downloads", false),
+    ("MUSIC", "Music", false),
+    ("PICTURES", "Pictures", false),
+    ("VIDEOS", "Videos", false),
+];
+
+/// `XDG_<name>_DIR` from the contents of a `user-dirs.dirs`, expanded.
+fn user_dir_from(contents: &str, name: &str, home: &Path) -> Option<PathBuf> {
+    let key = format!("XDG_{name}_DIR=");
+    // The last assignment wins, as when the file is sourced.
+    let line = contents.lines().map(str::trim).rfind(|l| l.starts_with(&key))?;
+    let raw = line[key.len()..].trim().strip_prefix('"')?.strip_suffix('"')?;
+    let mut value = String::new();
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        value.push(if c == '\\' { chars.next()? } else { c });
+    }
+    let path = match value.strip_prefix("$HOME") {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => home.join(rest.trim_start_matches('/')),
+        Some(_) => return None,
+        None => PathBuf::from(value),
+    };
+    path.is_absolute().then_some(path)
+}
+
+/// `path` as a quoted `user-dirs.dirs` value (`$HOME`-relative if it can be).
+fn user_dir_value(path: &Path, home: &Path) -> String {
+    let (prefix, rest) = match path.strip_prefix(home) {
+        Ok(rest) if !rest.as_os_str().is_empty() => ("$HOME/", rest),
+        _ => ("", path),
+    };
+    let mut out = format!("\"{prefix}");
+    for c in rest.to_string_lossy().chars() {
+        if matches!(c, '"' | '\\' | '$' | '`') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('"');
+    out
+}
+
+/// Give an isolated session (private dirs in `root`) its own XDG user dirs
+/// config: private desktop, templates and public dirs, the user's real
+/// documents, downloads, music, pictures and videos (from `real`, the
+/// user's `user-dirs.dirs`, else the defaults). Writes `user-dirs.dirs` and
+/// a `user-dirs.conf` that stops `xdg-user-dirs-update` from rewriting it,
+/// and returns the matching `XDG_<name>_DIR` variables for the child. Without
+/// a HOME, there is nothing to keep apart from.
+fn isolated_user_dirs(root: &Path, home: Option<&Path>, real: Option<&str>) -> anyhow::Result<Vec<(OsString, OsString)>> {
+    let Some(home) = home else { return Ok(Vec::new()) };
+    let mut file = String::from(
+        "# Written by waytty for the isolated session (rewritten on every start).\n\
+         # Desktop, templates and public are private; the rest are your real dirs.\n",
+    );
+    let mut env = Vec::new();
+    for &(name, default, private) in USER_DIRS {
+        let path = if private {
+            let d = root.join("user-dirs").join(default.to_lowercase());
+            private_dir(&d)?;
+            d
+        } else {
+            real.and_then(|r| user_dir_from(r, name, home)).unwrap_or_else(|| home.join(default))
+        };
+        file.push_str(&format!("XDG_{name}_DIR={}\n", user_dir_value(&path, home)));
+        env.push((format!("XDG_{name}_DIR").into(), path.into_os_string()));
+    }
+    let config = root.join("config");
+    std::fs::write(config.join("user-dirs.dirs"), file).context("writing user-dirs.dirs")?;
+    std::fs::write(config.join("user-dirs.conf"), "# Written by waytty: keep user-dirs.dirs as written.\nenabled=False\n")
+        .context("writing user-dirs.conf")?;
+    Ok(env)
+}
+
 /// The command and environment for `--desktop` / `COMMAND`, plus isolation.
 /// Also returns notes for the log (the log isn't open yet).
 ///
@@ -198,6 +281,9 @@ pub fn launch(desktop: Option<Desktop>, command: &[OsString], isolate: bool) -> 
             private_dir(&d)?;
             env.push((var.into(), d.into_os_string()));
         }
+        let home = std::env::var_os("HOME").map(PathBuf::from).filter(|h| h.is_absolute());
+        let real_user_dirs = config_home().and_then(|c| std::fs::read_to_string(c.join("user-dirs.dirs")).ok());
+        env.extend(isolated_user_dirs(&root, home.as_deref(), real_user_dirs.as_deref())?);
         // Programs with file capabilities run in secure mode, where Mesa
         // reads XDG_CACHE_HOME with secure_getenv, gets nothing, and puts
         // its shader cache in the real ~/.cache. kwin_wayland is one
@@ -687,6 +773,42 @@ pub fn terminate_session(pgid: i32, grace: Duration) -> usize {
         }
     }
     killed
+}
+
+#[cfg(test)]
+mod user_dirs_tests {
+    use super::*;
+
+    #[test]
+    fn reads_and_writes_user_dirs() {
+        let home = Path::new("/home/u");
+        let real = "# comment\nXDG_DOCUMENTS_DIR=\"$HOME/Docs\"\nXDG_MUSIC_DIR=\"/srv/mu\\\"sic\"\nXDG_VIDEOS_DIR=\"$HOMEX/v\"\n";
+        assert_eq!(user_dir_from(real, "DOCUMENTS", home), Some(PathBuf::from("/home/u/Docs")));
+        assert_eq!(user_dir_from(real, "MUSIC", home), Some(PathBuf::from("/srv/mu\"sic")));
+        assert_eq!(user_dir_from(real, "VIDEOS", home), None);
+        assert_eq!(user_dir_from(real, "DOWNLOAD", home), None);
+        assert_eq!(user_dir_value(Path::new("/home/u/Docs"), home), "\"$HOME/Docs\"");
+        assert_eq!(user_dir_value(Path::new("/srv/mu\"sic"), home), "\"/srv/mu\\\"sic\"");
+    }
+
+    #[test]
+    fn isolated_user_dirs_are_private_except_the_files() {
+        let tmp = std::env::temp_dir().join(format!("waytty-user-dirs-test-{}", std::process::id()));
+        let root = tmp.join("isolate");
+        std::fs::create_dir_all(root.join("config")).unwrap();
+        let home = tmp.join("home");
+        let env = isolated_user_dirs(&root, Some(&home), Some("XDG_DOWNLOAD_DIR=\"$HOME/dl\"\n")).unwrap();
+        let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| PathBuf::from(v)).unwrap();
+        assert_eq!(get("XDG_DESKTOP_DIR"), root.join("user-dirs/desktop"));
+        assert!(root.join("user-dirs/templates").is_dir());
+        assert_eq!(get("XDG_DOWNLOAD_DIR"), home.join("dl"));
+        assert_eq!(get("XDG_PICTURES_DIR"), home.join("Pictures"));
+        let file = std::fs::read_to_string(root.join("config/user-dirs.dirs")).unwrap();
+        assert!(file.contains("XDG_DOWNLOAD_DIR=\"$HOME/dl\"\n"), "{file}");
+        assert_eq!(user_dir_from(&file, "DESKTOP", &home), Some(root.join("user-dirs/desktop")));
+        assert!(std::fs::read_to_string(root.join("config/user-dirs.conf")).unwrap().contains("enabled=False"));
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
 }
 
 #[cfg(test)]

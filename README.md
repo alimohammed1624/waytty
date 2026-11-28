@@ -367,13 +367,21 @@ Isolated, the nested session gets:
 * Mesa's shader cache turned off: programs with file capabilities, such as
   `kwin_wayland` (`cap_sys_nice`), ignore `XDG_CACHE_HOME` and would
   otherwise write it to your real `~/.cache`.
+* Private Desktop, Templates and Public folders under
+  `isolate/<name>/user-dirs/`, through a `user-dirs.dirs` in the isolated
+  config dir (rewritten on every start), so a nested Plasma doesn't put its
+  files in your real `~/Desktop`. Documents, Downloads, Music, Pictures and
+  Videos stay your real ones (from your `user-dirs.dirs`, else the
+  defaults). The `XDG_*_DIR` variables are set to match.
 
 Not isolated:
 
-* **The rest of your home directory.** Apps run as you, with your real
-  `$HOME`: they can read and write your files, and your shell writes its
-  history (`~/.zsh_history`, `~/.bash_history`) and uses `~/.ssh` and
-  `~/.gnupg` as usual.
+* **`$HOME` and the rest of your home directory.** `$HOME` stays your real
+  home, so your shell, dotfiles, SSH keys and personal folders work inside
+  the nested session. Apps run as you: they can read and write your files,
+  your shell writes its history (`~/.zsh_history`, `~/.bash_history`) and
+  uses `~/.ssh` and `~/.gnupg` as usual, and apps that hard-code paths under
+  `~` instead of using the XDG dirs can still write there.
 * **The system bus and the machine.** NetworkManager, UPower, udisks and
   polkit are the machine's own. **Plasma's Sleep, Restart and Shut Down act
   on the real machine.**
