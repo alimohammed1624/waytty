@@ -2,6 +2,7 @@
 
 mod backend;
 mod compositor;
+mod gnome;
 mod guest;
 mod handlers;
 mod input;
@@ -42,7 +43,9 @@ enum GraphicsMode {
 
 /// A Wayland compositor that renders to the terminal using the kitty graphics
 /// protocol. Spawns COMMAND (or the --desktop preset) with WAYLAND_DISPLAY
-/// pointing at it and exits when it exits. Press Ctrl+Alt+Shift+Q to quit.
+/// pointing at it and exits when it exits; `--desktop gnome` instead runs
+/// GNOME Shell headless and shows it through its remote-desktop API. Press
+/// Ctrl+Alt+Shift+Q to quit.
 #[derive(ClapParser, Debug)]
 #[command(
     name = "waytty",
@@ -58,7 +61,8 @@ struct Cli {
     desktop: Option<Desktop>,
 
     /// Give the nested session private XDG config/data/state/cache dirs under
-    /// waytty's state dir (~/.local/state/waytty/isolate/<name>).
+    /// waytty's state dir (~/.local/state/waytty/isolate/<name>). Always on
+    /// for --desktop gnome.
     #[arg(long)]
     isolate: bool,
 
@@ -106,10 +110,6 @@ struct Cli {
 
 fn main() {
     let cli = Cli::parse();
-    if cli.desktop == Some(Desktop::Gnome) {
-        eprintln!("waytty: --desktop gnome is not yet supported");
-        std::process::exit(1);
-    }
     let mut cleanup = Cleanup::default();
     let code = match run(cli, &mut cleanup) {
         Ok(code) => {
@@ -123,6 +123,9 @@ fn main() {
             1
         }
     };
+    if let Some(dir) = cleanup.gnome_runtime {
+        gnome::remove_runtime_dir(&dir);
+    }
     if let Some(dir) = cleanup.private_runtime {
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -133,10 +136,11 @@ fn main() {
 #[derive(Default)]
 struct Cleanup {
     private_runtime: Option<PathBuf>,
+    gnome_runtime: Option<PathBuf>,
 }
 
 fn run(cli: Cli, cleanup: &mut Cleanup) -> anyhow::Result<i32> {
-    let launch = session::launch(cli.desktop, &cli.command, cli.isolate)?;
+    let mut launch = session::launch(cli.desktop, &cli.command, cli.isolate)?;
     cleanup.private_runtime = session::ensure_runtime_dir()?;
 
     let (log_path, exclusive) = match &cli.log {
@@ -158,6 +162,16 @@ fn run(cli: Cli, cleanup: &mut Cleanup) -> anyhow::Result<i32> {
         tracing::info!("XDG_RUNTIME_DIR was not set; using private {}", d.display());
     }
     session::become_subreaper();
+
+    let gnome_opts = gnome::Options {
+        xkb_layout: cli.xkb_layout.clone(),
+        xkb_variant: cli.xkb_variant.clone(),
+        xkb_options: cli.xkb_options.clone(),
+        max_fps: cli.max_fps,
+    };
+    if cli.desktop == Some(Desktop::Gnome) {
+        cleanup.gnome_runtime = Some(gnome::prepare(&mut launch, &gnome_opts)?);
+    }
 
     // Block the termination signals (calloop delivers them through a
     // signalfd) before the terminal goes raw, so a signal during the probe
@@ -219,6 +233,9 @@ fn run(cli: Cli, cleanup: &mut Cleanup) -> anyhow::Result<i32> {
     term.writer.push(setup);
 
     let mut child = launch.command(&child_log)?;
+    if cli.desktop == Some(Desktop::Gnome) {
+        return gnome::run(term, signals, child, &gnome_opts);
+    }
 
     let event_loop: EventLoop<'static, State> = EventLoop::try_new()?;
     let display: Display<State> = Display::new()?;

@@ -28,6 +28,8 @@ pub struct Core {
     pub child_pid: Option<i32>,
     pub exit_code: Option<i32>,
     pub quit_requested: bool,
+    /// A fatal error to report once the terminal is restored.
+    pub fatal: Option<String>,
     /// evdev keycodes currently held down, as the guest sees them.
     pub pressed_keys: HashSet<u32>,
     /// Map keys by physical position (the guest's layout matches the local one).
@@ -42,6 +44,7 @@ impl Core {
             child_pid: None,
             exit_code: None,
             quit_requested: false,
+            fatal: None,
             pressed_keys: HashSet::new(),
             prefer_base_layout,
         }
@@ -51,6 +54,12 @@ impl Core {
         self.quit_requested = true;
         self.loop_signal.stop();
         self.loop_signal.wakeup();
+    }
+
+    pub fn fail(&mut self, msg: String) {
+        tracing::error!("{msg}");
+        self.fatal.get_or_insert(msg);
+        self.quit();
     }
 }
 
@@ -276,5 +285,9 @@ pub fn run<G: Guest>(mut event_loop: EventLoop<'static, G>, g: &mut G, signals: 
     // desktops leave dozens of helpers behind.
     session::terminate_session(pgid, Duration::from_secs(3));
     tty::CHILD_PGID.store(0, Ordering::Relaxed);
-    Ok(g.core().exit_code.unwrap_or(0))
+    let core = g.core();
+    if let Some(msg) = core.fatal.take() {
+        anyhow::bail!(msg);
+    }
+    Ok(core.exit_code.unwrap_or(0))
 }

@@ -20,7 +20,8 @@ pub enum Desktop {
     Sway,
     /// KDE Plasma 6 (KWin), started with its own D-Bus session.
     Kde,
-    /// GNOME (not supported yet).
+    /// GNOME Shell, run headless and viewed over its remote-desktop API
+    /// (always isolated; needs pipewire and wireplumber).
     Gnome,
 }
 
@@ -57,7 +58,7 @@ pub fn state_dir() -> anyhow::Result<PathBuf> {
 }
 
 /// Create `dir` (and parents) with mode 0700 for the new components.
-fn private_dir(dir: &Path) -> anyhow::Result<()> {
+pub fn private_dir(dir: &Path) -> anyhow::Result<()> {
     DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -70,7 +71,7 @@ pub fn launch(desktop: Option<Desktop>, command: &[OsString], isolate: bool) -> 
     let mut env: Vec<(OsString, OsString)> = Vec::new();
     let argv: Vec<OsString> = match desktop {
         None => command.to_vec(),
-        Some(Desktop::Gnome) => bail!("--desktop gnome is not yet supported"),
+        Some(Desktop::Gnome) => crate::gnome::argv(),
         Some(Desktop::Labwc) => vec!["labwc".into()],
         Some(Desktop::Sway) => vec!["sway".into()],
         Some(Desktop::Kde) => {
@@ -98,6 +99,7 @@ pub fn launch(desktop: Option<Desktop>, command: &[OsString], isolate: bool) -> 
         // Friendly error before the terminal is touched.
         let needed: &[&str] = match d {
             Desktop::Kde => &["dbus-run-session", "startplasma-wayland"],
+            Desktop::Gnome => crate::gnome::REQUIRED_PROGRAMS,
             _ => &[],
         };
         for prog in needed.iter().map(OsStr::new).chain(std::iter::once(argv[0].as_os_str())) {
@@ -106,7 +108,9 @@ pub fn launch(desktop: Option<Desktop>, command: &[OsString], isolate: bool) -> 
             }
         }
     }
-    if isolate {
+    // A second GNOME on the user's own config would share dconf, GOA,
+    // Evolution and Tracker data with the real session: always isolate it.
+    if isolate || desktop == Some(Desktop::Gnome) {
         let name = match desktop {
             Some(d) => d.name().to_string(),
             None => Path::new(&argv[0])
@@ -130,6 +134,11 @@ pub fn launch(desktop: Option<Desktop>, command: &[OsString], isolate: bool) -> 
 }
 
 impl Launch {
+    /// The value this launch sets for `var`, if any.
+    pub fn env_var(&self, var: &str) -> Option<&OsStr> {
+        self.env.iter().rev().find(|(k, _)| k == var).map(|(_, v)| v.as_os_str())
+    }
+
     /// The child command: its own session and process group (so it never
     /// touches our terminal and is stopped as a whole), output to `log`, and
     /// no blocked signals.
