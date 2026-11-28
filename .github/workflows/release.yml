@@ -1,0 +1,86 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-24.04
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    # Ubuntu 22.04's glibc (2.35) sets the floor for the binaries.
+    container: ubuntu:22.04
+    steps:
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential pkg-config clang libclang-dev python3 curl ca-certificates git \
+            libwayland-dev libxkbcommon-dev libpixman-1-dev
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: |
+          curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Check the tag matches Cargo.toml
+        run: |
+          v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          test "v$v" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME != Cargo.toml $v"; exit 1; }
+      - name: Build and package
+        run: .github/scripts/build-release.sh "${GITHUB_REF_NAME#v}" dist
+      - name: Smoke test
+        run: |
+          tar -xzf dist/waytty-*.tar.gz -C /tmp
+          /tmp/waytty-*/waytty --version
+          /tmp/waytty-*/waytty --help >/dev/null
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: dist/*
+
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cat > notes.md <<EOF
+          ## Install
+
+          \`\`\`sh
+          curl -fsSL https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/main/install.sh | sh
+          \`\`\`
+
+          Or download a tarball below, check it against its \`.sha256\` file and put
+          \`waytty\` on your PATH.
+
+          Prebuilt for Linux x86_64 and aarch64 with glibc 2.34 or newer (Ubuntu 22.04+,
+          Debian 12+, Fedora 35+). Runtime dependency: libxkbcommon (\`libxkbcommon0\` on
+          Debian/Ubuntu). \`--desktop gnome\` also needs libpipewire-0.3, which is loaded
+          only when that desktop is used. macOS and other systems work as clients only;
+          see #1 for running a Mac as the server.
+          EOF
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "waytty $GITHUB_REF_NAME" \
+            --notes-file notes.md \
+            --generate-notes \
+            --verify-tag

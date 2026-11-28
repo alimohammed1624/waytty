@@ -42,6 +42,45 @@ GNOME (overview, search, foot, a click, a resize, quit):
 
 ## Install
 
+```sh
+curl -fsSL https://raw.githubusercontent.com/alimohammed1624/waytty/main/install.sh | sh
+```
+
+This downloads the latest [release](https://github.com/alimohammed1624/waytty/releases),
+checks its sha256 and installs `waytty` to `~/.local/bin`, without sudo. It
+then tells you about any missing runtime libraries and the command to install
+them. Set `WAYTTY_VERSION=v0.1.0` to pin a release or `WAYTTY_INSTALL_DIR` to
+install elsewhere, e.g. `curl -fsSL ... | WAYTTY_VERSION=v0.1.0 sh`.
+
+### Supported platforms
+
+| Platform | Status |
+| --- | --- |
+| Linux x86_64, glibc 2.34+ (Ubuntu 22.04+, Debian 12+, Fedora 35+, Arch) | prebuilt |
+| Linux aarch64, glibc 2.34+ | prebuilt |
+| Other Linux (musl, other CPUs) | [build from source](#build-from-source) |
+| macOS, Windows, BSD | client only: SSH from kitty into a Linux box running waytty |
+
+waytty is the server end: it runs on the Linux machine whose desktop you want.
+Your local machine only needs a terminal with the kitty graphics protocol,
+so a Mac works fine as the client. Running a Mac as the server is tracked in
+[issue #1](https://github.com/alimohammed1624/waytty/issues/1).
+
+Runtime dependencies: `libxkbcommon` and its XKB data (Debian/Ubuntu:
+`libxkbcommon0`, which pulls in `xkb-data`). Pixman is linked in statically.
+`--desktop gnome` also needs `libpipewire-0.3` (Debian/Ubuntu:
+`libpipewire-0.3-0`), but the release binaries load it only when you use that
+desktop, so other desktops run without PipeWire installed.
+
+### Desktops to run
+
+To run a desktop you also need a nested compositor, such as `labwc`, `sway`
+(any wlroots compositor should work) or KDE Plasma 6, plus some apps, such as
+`foot`. GNOME needs `gnome-shell` (tested with 51), `pipewire`,
+`wireplumber`, `dconf-cli` and `dbus-run-session`; see [GNOME](#gnome).
+
+### Build from source
+
 waytty is a Rust program built on [Smithay](https://github.com/Smithay/smithay).
 It renders in software with Pixman, so it needs no GPU.
 
@@ -54,13 +93,11 @@ cargo install --path .
 cargo build --release   # binary: target/release/waytty
 ```
 
-Building also needs `libpipewire-0.3-dev`, `libspa-0.2-dev` and `clang`
-(for the PipeWire bindings used by `--desktop gnome`).
-
-To run a desktop you also need a nested compositor, such as `labwc`, `sway`
-(any wlroots compositor should work) or KDE Plasma 6, plus some apps, such as
-`foot`. GNOME needs `gnome-shell` (tested with 51), `pipewire`,
-`wireplumber`, `dconf-cli` and `dbus-run-session`; see [GNOME](#gnome).
+Building also needs `libpipewire-0.3-dev` and `libspa-0.2-dev` (0.3.65 or
+newer) and `clang` (for the PipeWire bindings used by `--desktop gnome`). A
+source build links libpipewire directly; the release binaries are built by
+[`.github/scripts/build-release.sh`](.github/scripts/build-release.sh), which
+replaces it with a lazy-loading stub and links Pixman statically.
 
 ## Usage
 

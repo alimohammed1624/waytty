@@ -139,6 +139,21 @@ fn main() {
     std::process::exit(code);
 }
 
+/// Release binaries don't link libpipewire: a stub loads it on first use and
+/// aborts if that fails. Load it up front so a missing library is a clean
+/// error. In a normal build it is already linked and this is a no-op.
+fn require_libpipewire() -> anyhow::Result<()> {
+    let name = c"libpipewire-0.3.so.0";
+    let handle = unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL) };
+    if handle.is_null() {
+        bail!(
+            "--desktop gnome needs libpipewire-0.3.so.0 \
+             (Debian/Ubuntu: libpipewire-0.3-0, Fedora: pipewire-libs, Arch: libpipewire)"
+        );
+    }
+    Ok(())
+}
+
 /// Directories to remove on exit.
 #[derive(Default)]
 struct Cleanup {
@@ -182,6 +197,7 @@ fn run(cli: Cli, cleanup: &mut Cleanup) -> anyhow::Result<i32> {
         isolate,
     };
     if cli.desktop == Some(Desktop::Gnome) {
+        require_libpipewire()?;
         cleanup.gnome_runtime = Some(gnome::prepare(&mut launch, &gnome_opts)?);
     }
 
