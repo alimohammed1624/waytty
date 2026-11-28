@@ -317,15 +317,19 @@ fn take_termination_signal() -> Option<i32> {
     }
 }
 
-/// Install a panic hook that restores the terminal, stops the child's process
-/// group and reports the panic (in the log, and briefly on the terminal).
+/// Install a panic hook that restores the terminal, stops the child's whole
+/// session (the same teardown as a normal exit: descendants, tagged
+/// processes, SIGTERM, grace period, SIGKILL; allocation-free and bounded)
+/// and reports the panic (in the log, and briefly on the terminal).
 pub fn install_panic_hook() {
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         restore_terminal();
-        let pgid = CHILD_PGID.load(Ordering::Relaxed);
+        // swap: a second panic (another thread, or during teardown) doesn't
+        // start another teardown.
+        let pgid = CHILD_PGID.swap(0, Ordering::Relaxed);
         if pgid > 0 {
-            unsafe { libc::kill(-pgid, libc::SIGTERM) };
+            crate::session::terminate_session(pgid, crate::session::TEARDOWN_GRACE);
         }
         tracing::error!("panic: {info}");
         prev(info);

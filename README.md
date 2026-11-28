@@ -408,8 +408,10 @@ source never update themselves.
 On exit, waytty stops the child's whole session, not only the direct child:
 the child runs in its own process group, and waytty is a child subreaper, so
 daemons that detach (D-Bus-activated services, portals, `kded`, ...) are still
-found. They get SIGTERM, then SIGKILL after 3 seconds. A Plasma session leaves
-about 40 such processes; none survive.
+found, as is anything carrying the `WAYTTY_SESSION` variable waytty sets for
+the child. They get SIGTERM, then SIGKILL after 3 seconds. A Plasma session
+leaves about 40 such processes; none survive. A panic runs the same teardown
+before waytty exits.
 
 ### Keybindings
 

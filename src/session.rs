@@ -2,11 +2,11 @@
 //! isolation directories, the runtime directory, the log file and stopping
 //! the child's whole process tree.
 
-use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
@@ -361,6 +361,7 @@ impl Launch {
         }
         cmd.args(&self.argv[1..])
             .envs(self.env.iter().map(|(k, v)| (k, v)))
+            .env(SESSION_TAG_VAR, session_tag())
             .env_remove("WAYLAND_SOCKET")
             .env_remove("DISPLAY")
             .stdin(std::process::Stdio::null())
@@ -442,40 +443,177 @@ pub fn become_subreaper() {
     unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) };
 }
 
-/// Every live process in the child's process group or below waytty in the
-/// process tree.
-fn session_processes(pgid: i32) -> Vec<i32> {
+/// Set in the child's environment, and so inherited by everything the
+/// session starts: teardown also stops processes that left both the child's
+/// process group and waytty's process tree but still carry it.
+pub const SESSION_TAG_VAR: &str = "WAYTTY_SESSION";
+
+/// This run's value of `SESSION_TAG_VAR` (see `session_tag`).
+static SESSION_TAG: OnceLock<String> = OnceLock::new();
+
+/// This run's session tag: waytty's pid and start time, so a stale tag from
+/// an earlier run with the same pid doesn't match.
+pub fn session_tag() -> &'static str {
+    SESSION_TAG.get_or_init(|| {
+        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+        format!("{}-{}", std::process::id(), t.as_nanos())
+    })
+}
+
+/// A process seen in /proc.
+#[derive(Clone, Copy)]
+struct Proc {
+    pid: i32,
+    ppid: i32,
+    /// Part of the session.
+    member: bool,
+}
+
+/// At most this many processes are looked at (more than a desktop machine
+/// runs). A fixed buffer: teardown also runs from the panic hook, where it
+/// must not allocate.
+const MAX_PROCS: usize = 32768;
+
+static SCAN: Mutex<[Proc; MAX_PROCS]> = Mutex::new([Proc { pid: 0, ppid: 0, member: false }; MAX_PROCS]);
+
+/// `buf` as a NUL-terminated `/proc/<pid>/<file>` path.
+fn proc_path<'a>(buf: &'a mut [u8; 64], pid: i32, file: &[u8]) -> &'a std::ffi::CStr {
+    let mut digits = [0u8; 12];
+    let mut n = 0;
+    let mut v = pid.unsigned_abs();
+    loop {
+        digits[n] = b'0' + (v % 10) as u8;
+        n += 1;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    let mut len = 0;
+    for &b in b"/proc/".iter().chain(digits[..n].iter().rev()).chain(b"/").chain(file.iter().take(32)) {
+        buf[len] = b;
+        len += 1;
+    }
+    buf[len] = 0;
+    std::ffi::CStr::from_bytes_with_nul(&buf[..=len]).unwrap_or(c"/proc/0/stat")
+}
+
+/// Read up to `buf.len()` bytes of `/proc/<pid>/stat`: (state, ppid, pgrp).
+fn read_stat(pid: i32) -> Option<(u8, i32, i32)> {
+    let mut path = [0u8; 64];
+    let path = proc_path(&mut path, pid, b"stat");
+    let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return None;
+    }
+    // pid (comm) state ppid pgrp ...: comm is at most 16 bytes, but may
+    // contain spaces and parens.
+    let mut buf = [0u8; 256];
+    let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+    unsafe { libc::close(fd) };
+    let buf = &buf[..usize::try_from(n).ok()?];
+    let rest = &buf[buf.iter().rposition(|&b| b == b')')? + 1..];
+    let mut fields = rest.split(|&b| b == b' ').filter(|f| !f.is_empty());
+    let state = *fields.next()?.first()?;
+    let num = |f: Option<&[u8]>| -> Option<i32> { std::str::from_utf8(f?).ok()?.parse().ok() };
+    Some((state, num(fields.next())?, num(fields.next())?))
+}
+
+/// Whether `/proc/<pid>/environ` contains `needle` (`\0VAR=value\0`).
+fn environ_contains(pid: i32, needle: &[u8]) -> bool {
+    let mut path = [0u8; 64];
+    let path = proc_path(&mut path, pid, b"environ");
+    let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return false;
+    }
+    // The first entry has no NUL in front: start with one.
+    let mut buf = [0u8; 4096];
+    let mut have = 1;
+    let mut found = false;
+    loop {
+        let n = unsafe { libc::read(fd, buf[have..].as_mut_ptr().cast(), buf.len() - have) };
+        if n <= 0 {
+            break;
+        }
+        have += n as usize;
+        if buf[..have].windows(needle.len()).any(|w| w == needle) {
+            found = true;
+            break;
+        }
+        // Keep a needle's length minus one: a match may span two reads.
+        let keep = (needle.len() - 1).min(have);
+        buf.copy_within(have - keep..have, 0);
+        have = keep;
+    }
+    unsafe { libc::close(fd) };
+    found
+}
+
+/// Mark the session's live processes in `procs`; returns how many entries
+/// were filled in. Members are the child's process group, processes
+/// carrying this run's session tag, and every descendant of those and of
+/// waytty (orphans reparent to waytty, the subreaper). Allocation-free.
+fn scan_session(pgid: i32, tag: Option<&str>, procs: &mut [Proc]) -> usize {
     let me = std::process::id() as i32;
-    let mut children: HashMap<i32, Vec<i32>> = HashMap::new();
-    let mut in_group = Vec::new();
-    let Ok(dir) = std::fs::read_dir("/proc") else { return Vec::new() };
-    for e in dir.flatten() {
-        let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<i32>().ok()) else { continue };
-        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else { continue };
-        // pid (comm) state ppid pgrp ...; comm may contain spaces and parens.
-        let Some(rest) = stat.rfind(')').map(|i| &stat[i + 1..]) else { continue };
-        let f: Vec<&str> = rest.split_whitespace().collect();
-        if f.len() < 3 || f[0] == "Z" {
+    let mut needle = [0u8; 128];
+    let needle_len = match tag {
+        Some(t) if SESSION_TAG_VAR.len() + t.len() + 3 <= needle.len() => {
+            let mut len = 0;
+            for &b in [0u8].iter().chain(SESSION_TAG_VAR.as_bytes()).chain(b"=").chain(t.as_bytes()).chain(&[0u8]) {
+                needle[len] = b;
+                len += 1;
+            }
+            len
+        }
+        _ => 0,
+    };
+    let needle = &needle[..needle_len];
+
+    let dir = unsafe { libc::opendir(c"/proc".as_ptr()) };
+    if dir.is_null() {
+        return 0;
+    }
+    let mut n = 0;
+    while n < procs.len() {
+        let ent = unsafe { libc::readdir(dir) };
+        if ent.is_null() {
+            break;
+        }
+        let name = unsafe { std::ffi::CStr::from_ptr((*ent).d_name.as_ptr()) };
+        let Some(pid) = std::str::from_utf8(name.to_bytes()).ok().and_then(|s| s.parse::<i32>().ok()) else { continue };
+        if pid == me {
             continue;
         }
-        let ppid: i32 = f[1].parse().unwrap_or(0);
-        let pgrp: i32 = f[2].parse().unwrap_or(0);
-        children.entry(ppid).or_default().push(pid);
-        if pgrp == pgid {
-            in_group.push(pid);
+        let Some((state, ppid, pgrp)) = read_stat(pid) else { continue };
+        if state == b'Z' {
+            continue;
         }
+        let member = pgrp == pgid || ppid == me || (!needle.is_empty() && environ_contains(pid, needle));
+        procs[n] = Proc { pid, ppid, member };
+        n += 1;
     }
-    let mut seen: HashSet<i32> = in_group.iter().copied().collect();
-    let mut stack = vec![me];
-    while let Some(p) = stack.pop() {
-        for &c in children.get(&p).map(Vec::as_slice).unwrap_or(&[]) {
-            if seen.insert(c) {
-                stack.push(c);
+    unsafe { libc::closedir(dir) };
+
+    // Descendants of members (a bounded number of passes: trees are shallow).
+    let procs = &mut procs[..n];
+    procs.sort_unstable_by_key(|p| p.pid);
+    for _ in 0..64 {
+        let mut changed = false;
+        for i in 0..procs.len() {
+            if !procs[i].member
+                && let Ok(j) = procs.binary_search_by_key(&procs[i].ppid, |p| p.pid)
+                && procs[j].member
+            {
+                procs[i].member = true;
+                changed = true;
             }
         }
+        if !changed {
+            break;
+        }
     }
-    seen.remove(&me);
-    seen.into_iter().collect()
+    n
 }
 
 fn reap_all() {
@@ -487,42 +625,68 @@ fn reap_all() {
     }
 }
 
-/// Stop the child's whole session: SIGTERM to its process group and every
-/// descendant, then SIGKILL whatever is left after `grace`.
-pub fn terminate_session(pgid: i32, grace: Duration) {
+/// How long the session gets to exit after SIGTERM.
+pub const TEARDOWN_GRACE: Duration = Duration::from_secs(3);
+
+/// Stop the child's whole session (see `scan_session` for what belongs to
+/// it): SIGTERM, then SIGKILL whatever is left after `grace`, then wait up
+/// to two more seconds. Returns how many processes needed SIGKILL.
+///
+/// Also runs from the panic hook: no allocation, no logging, bounded time.
+/// If another teardown holds the scan buffer (a panic during teardown), only
+/// the process group is signalled.
+pub fn terminate_session(pgid: i32, grace: Duration) -> usize {
     if pgid <= 0 {
-        return;
+        return 0;
     }
-    let signal_all = |sig: i32| {
-        unsafe { libc::kill(-pgid, sig) };
-        for pid in session_processes(pgid) {
-            unsafe { libc::kill(pid, sig) };
+    let mut guard = match SCAN.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            unsafe { libc::kill(-pgid, libc::SIGTERM) };
+            std::thread::sleep(grace.min(Duration::from_millis(500)));
+            unsafe { libc::kill(-pgid, libc::SIGKILL) };
+            return 0;
         }
     };
-    reap_all();
-    if session_processes(pgid).is_empty() {
-        return;
+    let procs = &mut guard[..];
+    let tag = SESSION_TAG.get().map(String::as_str);
+    // Signal the members; returns how many there were.
+    let mut signal_all = |sig: i32| -> usize {
+        reap_all();
+        let n = scan_session(pgid, tag, procs);
+        let mut count = 0;
+        for p in procs[..n].iter().filter(|p| p.member) {
+            if sig != 0 {
+                unsafe { libc::kill(p.pid, sig) };
+            }
+            count += 1;
+        }
+        if sig != 0 {
+            unsafe { libc::kill(-pgid, sig) };
+        }
+        count
+    };
+    if signal_all(0) == 0 {
+        return 0;
     }
     signal_all(libc::SIGTERM);
     let deadline = Instant::now() + grace;
     while Instant::now() < deadline {
-        reap_all();
-        if session_processes(pgid).is_empty() {
-            return;
-        }
         std::thread::sleep(Duration::from_millis(50));
+        if signal_all(0) == 0 {
+            return 0;
+        }
     }
-    let left = session_processes(pgid);
-    tracing::warn!(count = left.len(), "processes ignored SIGTERM; sending SIGKILL");
-    signal_all(libc::SIGKILL);
+    let killed = signal_all(libc::SIGKILL);
     let deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < deadline {
-        reap_all();
-        if session_processes(pgid).is_empty() {
-            return;
-        }
         std::thread::sleep(Duration::from_millis(20));
+        if signal_all(0) == 0 {
+            break;
+        }
     }
+    killed
 }
 
 #[cfg(test)]

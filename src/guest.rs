@@ -247,6 +247,18 @@ pub fn run<G: Guest>(mut event_loop: EventLoop<'static, G>, g: &mut G, signals: 
     crate::profile::mark("child_spawned");
     g.started();
 
+    // Debug builds only: WAYTTY_DEBUG_PANIC_AFTER_MS=N panics N ms after the
+    // child started, to test the panic hook's teardown.
+    #[cfg(debug_assertions)]
+    if let Some(ms) = std::env::var("WAYTTY_DEBUG_PANIC_AFTER_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
+        use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
+        handle
+            .insert_source(Timer::from_duration(Duration::from_millis(ms)), |_, _, _: &mut G| -> TimeoutAction {
+                panic!("WAYTTY_DEBUG_PANIC_AFTER_MS")
+            })
+            .map_err(|e| anyhow::anyhow!("insert debug panic timer: {e}"))?;
+    }
+
     g.core().term.kick_writer();
 
     loop {
@@ -296,8 +308,12 @@ pub fn run<G: Guest>(mut event_loop: EventLoop<'static, G>, g: &mut G, signals: 
     g.shutdown();
     // Stop the whole session, also when the child itself already exited:
     // desktops leave dozens of helpers behind.
-    session::terminate_session(pgid, Duration::from_secs(3));
+    // The panic hook does the same if it finds CHILD_PGID still set.
+    let killed = session::terminate_session(pgid, session::TEARDOWN_GRACE);
     tty::CHILD_PGID.store(0, Ordering::Relaxed);
+    if killed > 0 {
+        tracing::warn!(count = killed, "processes ignored SIGTERM; sent SIGKILL");
+    }
     let core = g.core();
     if let Some(msg) = core.fatal.take() {
         anyhow::bail!(msg);
