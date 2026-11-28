@@ -5,15 +5,20 @@ A Wayland compositor whose output is your terminal.
 waytty draws every frame into the terminal you're sitting in, using the
 [kitty graphics protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/).
 Keyboard and mouse input come from the same terminal. SSH from kitty into a
-headless Linux box, run `waytty -- labwc`, and you get a whole labwc desktop
-inside the terminal window. It's a remote desktop without VNC: one SSH
+headless Linux box, run `waytty --desktop labwc` (or `sway`, or `kde`), and
+you get a whole desktop inside the terminal window. It's a remote desktop without VNC: one SSH
 connection, no extra ports, no client app.
 
 ![labwc with two foot windows running inside waytty inside kitty](docs/screenshots/05-click-to-focus.png)
 
-A 31-second video of the full flow (starting waytty, typing, the root menu,
-a second window, click to focus, resize, quit):
-[`docs/videos/waytty-demo.mp4`](docs/videos/waytty-demo.mp4).
+Videos of the full flow (starting waytty, typing, the root menu, a second
+window, click to focus, resize, quit):
+[`docs/videos/waytty-demo.mp4`](docs/videos/waytty-demo.mp4) and, with
+`--desktop labwc`, [`docs/videos/waytty-labwc-demo.mp4`](docs/videos/waytty-labwc-demo.mp4).
+
+| sway (`--desktop sway`) | KDE Plasma 6.7 (`--desktop kde`) |
+| --- | --- |
+| ![sway with two foot windows inside waytty](docs/screenshots/desktop-sway.png) | ![KDE Plasma with foot inside waytty](docs/screenshots/desktop-kde.png) |
 
 | Screenshot | What it shows |
 | --- | --- |
@@ -24,6 +29,9 @@ a second window, click to focus, resize, quit):
 | [05-click-to-focus](docs/screenshots/05-click-to-focus.png) | clicking the first window raised and focused it |
 | [06-resized](docs/screenshots/06-resized.png) | kitty's window shrunk; the output followed |
 | [07-quit-restored](docs/screenshots/07-quit-restored.png) | after Ctrl+Alt+Shift+Q: the shell prompt is back, terminal restored |
+| [ssh-02-desktop](docs/screenshots/ssh-02-desktop.png), [ssh-03-typing](docs/screenshots/ssh-03-typing.png), [ssh-04-root-menu](docs/screenshots/ssh-04-root-menu.png), [ssh-07-resized](docs/screenshots/ssh-07-resized.png) | the same flow from a second verification run at 1600×1000 |
+| [desktop-sway](docs/screenshots/desktop-sway.png) | `waytty --desktop sway --isolate`: two foot windows, sway's bar |
+| [desktop-kde](docs/screenshots/desktop-kde.png) | `waytty --desktop kde --isolate`: Plasma 6.7 with its panel and foot |
 
 ## Install
 
@@ -39,8 +47,9 @@ cargo install --path .
 cargo build --release   # binary: target/release/waytty
 ```
 
-To run a desktop you also need a nested compositor, such as `labwc` (any
-wlroots compositor should work), plus some apps, such as `foot`.
+To run a desktop you also need a nested compositor, such as `labwc`, `sway`
+(any wlroots compositor should work) or KDE Plasma 6, plus some apps, such as
+`foot`.
 
 ## Usage
 
@@ -48,7 +57,7 @@ On your machine, in kitty:
 
 ```sh
 kitten ssh myserver      # plain `ssh` works too
-waytty -- labwc
+waytty --desktop labwc   # or: waytty -- labwc
 ```
 
 waytty spawns the command with `WAYLAND_DISPLAY` pointing at itself and exits
@@ -59,6 +68,52 @@ For wlroots compositors, waytty sets `WLR_BACKENDS=wayland`,
 `WLR_RENDERER=pixman` and `WLR_NO_HARDWARE_CURSORS=1` unless you already set
 them (opt out with `--no-wlr-env`). It also unsets `DISPLAY`. The child's
 stdout and stderr go to the log file, never to your terminal.
+
+### Desktops
+
+`--desktop NAME` is shorthand for the right command and environment.
+`waytty -- <command>` keeps working for anything else.
+
+| Preset | Runs | Notes |
+| --- | --- | --- |
+| `labwc` | `labwc` | Stacking wlroots compositor. Right-click the desktop for its menu. |
+| `sway` | `sway` | Tiling wlroots compositor; uses your sway config. |
+| `kde` | `dbus-run-session -- startplasma-wayland` | KDE Plasma 6 (tested with 6.7). KWin picks its QPainter renderer by itself. |
+| `gnome` | – | Not supported yet; waytty says so and exits. |
+
+For `kde`, Plasma normally hands the session to the systemd user manager,
+which over SSH is usually missing or shared with the machine's own session.
+waytty starts it with `[General] systemdBoot=false` instead, so every Plasma
+process is waytty's descendant. The setting comes from a private `startkderc`
+in `~/.local/state/waytty/kde-xdg/`, placed in front of `XDG_CONFIG_DIRS`, so
+your own `~/.config` is not changed. KWin needs three globals from its host,
+which waytty provides: `wp_single_pixel_buffer_manager_v1`, keyboard shortcuts
+inhibit (always granted) and `xdg_toplevel_icon`.
+
+Plasma is heavy for this transport: KWin repaints the whole output on most
+updates, so expect 0.5–1 MB per frame on a 1264×680 output.
+
+**Plasma's Sleep, Restart and Shut Down act on the real machine**, like on a
+local login. On a remote box that is normally what you want; just know that
+"Shut Down" in the nested Plasma powers off the server.
+
+### Isolation
+
+`--isolate` gives the nested session its own `XDG_CONFIG_HOME`,
+`XDG_DATA_HOME`, `XDG_STATE_HOME` and `XDG_CACHE_HOME` under
+`~/.local/state/waytty/isolate/<name>/` (`<name>` is the preset, or the
+command's name). It is opt-in. Use it to try a desktop without letting it
+rewrite your real configuration, Plasma in particular. The directories persist
+between runs, so settings made inside the isolated desktop are kept. Put a
+config there to customise it, e.g. `isolate/sway/config/sway/config`.
+
+### Stopping
+
+On exit, waytty stops the child's whole session, not only the direct child:
+the child runs in its own process group, and waytty is a child subreaper, so
+daemons that detach (D-Bus-activated services, portals, `kded`, ...) are still
+found. They get SIGTERM, then SIGKILL after 3 seconds. A Plasma session leaves
+about 40 such processes; none survive.
 
 ### Keybindings
 
@@ -78,11 +133,18 @@ are handled by kitty first and never reach waytty.
 | `--max-fps N` | `30` | Upper bound on frames sent to the terminal |
 | `--zlib-level N` | `1` | zlib level for pixel data (0–9) |
 | `--xkb-layout`, `--xkb-variant`, `--xkb-options` | `us` | Keymap presented to clients (see Caveats) |
-| `--log FILE` | `$XDG_RUNTIME_DIR/waytty-<pid>.log` | Log for waytty and the child's output |
+| `--desktop labwc\|sway\|kde\|gnome` | – | Run a desktop preset instead of a command (see Desktops) |
+| `--isolate` | off | Private XDG config/data/state/cache dirs for the session |
+| `--log FILE` | `$XDG_RUNTIME_DIR/waytty-<pid>.log` | Log for waytty, its stderr and the child's output; created with mode 0600 and never through a symlink |
 | `--probe-timeout MS` | `3000` | How long to wait for the terminal's answers at startup |
 | `--no-wlr-env` | off | Don't set the `WLR_*` defaults for the child |
 
-Set `WAYTTY_LOG=debug` (a `tracing` filter) for per-frame logging.
+Set `WAYTTY_LOG=debug` (a `tracing` filter) for per-frame logging. Key
+events are never logged with their contents.
+
+If `XDG_RUNTIME_DIR` is unset (e.g. sshd without PAM), waytty creates a
+private 0700 directory in `/tmp` for its socket, removes it on exit, and puts
+the default log in `~/.local/state/waytty/` instead.
 
 ## How it works
 
@@ -118,9 +180,12 @@ Set `WAYTTY_LOG=debug` (a `tracing` filter) for per-frame logging.
     base64 bytes, and splits larger rectangles into bands until each band fits.
     The full-frame `a=T` transmit is chunked normally.
 * **Backpressure.** waytty writes through its own non-blocking file
-  description of `/dev/tty`. Each frame ends with a DSR (`CSI 5 n`). Until the
-  terminal answers `CSI 0 n`, nothing new is rendered, and damage keeps
-  accumulating and goes out as one update. `wl_surface.frame` callbacks and
+  description of `/dev/tty`. Each frame ends with a tiny kitty graphics query
+  whose image id carries a frame sequence number. Until the terminal echoes
+  that id back, nothing new is rendered, and damage keeps accumulating and
+  goes out as one update. If no answer arrives within 3 s, waytty moves on;
+  the tag means a late answer is recognised as stale instead of acking the
+  next frame. `wl_surface.frame` callbacks and
   presentation-time feedback are released on that answer. At most one frame
   is ever queued, input is read the whole time, and `--max-fps` caps the rate.
   An idle desktop sends nothing at all.
@@ -132,6 +197,13 @@ Set `WAYTTY_LOG=debug` (a `tracing` filter) for per-frame logging.
   repeat drives repeats, and client-side repeat is disabled, so a slow link
   can't cause runaway repeats. Losing focus releases every held key. Mouse
   coordinates are output pixels.
+  * With the kitty keyboard protocol every key is an escape sequence, so a
+    lone ESC byte is never treated as the Escape key, however slow the link.
+    In legacy mode, a lone ESC (or `ESC` plus one byte, i.e. Alt+key) becomes
+    a key after 50 ms with nothing following; a longer partial sequence waits
+    1 s and is then dropped rather than typed. Alt+`[`, `P`, `]`, `_`, `O`
+    never start a string sequence that swallows input, and string sequences
+    are capped at 4 KB and cancelled by the next ESC.
 * **Window policy.** Every toplevel fills the output, with the maximized and
   tiled states set and server-side decorations (of which waytty draws none).
   The newest window goes on top and gets focus; clicking a window raises and
@@ -139,22 +211,33 @@ Set `WAYTTY_LOG=debug` (a `tracing` filter) for per-frame logging.
 * **Globals.** `wl_compositor`, `wl_subcompositor`, `wl_shm`, `xdg_wm_base`,
   `zxdg_decoration_manager_v1`, `wl_seat`, `wl_output` + `zxdg_output_manager_v1`,
   `wl_data_device_manager`, primary selection, `wp_viewporter`,
-  `wp_presentation`, relative pointer, pointer constraints, pointer gestures
-  and cursor-shape. That covers what wlroots' wayland backend requires and
-  most of what it optionally uses.
+  `wp_presentation`, relative pointer, pointer constraints, pointer gestures,
+  cursor-shape, single-pixel buffers, keyboard shortcuts inhibit and
+  toplevel icons. That covers what wlroots' and KWin's wayland backends
+  require and most of what they optionally use.
 * **Nested-wlroots details.** wlroots' wayland backend ignores the size in the
   first configure, so waytty configures a window again once it maps at the
   wrong size. Relative motion is sent before the absolute position; the
   opposite order makes the nested cursor overshoot.
-* **Cleanup.** The terminal is restored on normal exit, on panic and on
-  SIGINT/SIGTERM/SIGHUP. Raw mode is undone, every mode is reset, the image is
-  deleted, and any escape sequence cut off mid-write is finished first.
+* **Cleanup.** The terminal is restored on every exit path: normal exit,
+  child exit, errors (including startup errors after raw mode), panics and
+  SIGINT/SIGTERM/SIGHUP/SIGQUIT. The signals are blocked before raw mode is
+  entered, so even one that arrives during the startup probe is handled. The
+  restore uses its own duplicate of the terminal fd. It first closes an
+  escape sequence cut off mid-write (`ESC \`) and any open chunked image
+  transfer (an empty final chunk), then undoes raw mode, resets every mode
+  and deletes the image. At exit waytty also waits briefly for the last
+  frame's answer, so it isn't left for your shell to read.
+* **stderr.** After startup, waytty's own stderr points at the log, so stray
+  library output (e.g. `WAYLAND_DEBUG`) can't land inside graphics escapes.
+  The child's stdout and stderr also go to the log; stdin is `/dev/null`.
 
 Source layout: `src/kitty.rs` (encoder), `src/parser.rs` (terminal input
 parser), `src/keymap.rs`, `src/tty.rs` (raw mode, probing, restore),
 `src/writer.rs` (bounded non-blocking writer), `src/backend.rs` (render,
 encode, pacing), `src/input.rs`, `src/handlers.rs` (protocols and window
-policy), `src/state.rs` and `src/main.rs`.
+policy), `src/session.rs` (desktop presets, isolation, runtime dir, log,
+stopping the session), `src/state.rs` and `src/main.rs`.
 
 ## Measured throughput
 
@@ -221,8 +304,20 @@ headless stack:
    `kitten @ resize-os-window`, and the output-mode route (changing the host's
    output size) was also tested.
 
-Unit tests cover the encoder and chunker, the terminal input parser, the
-keymap and the quit combination: `cargo test`.
+The desktop presets were checked on the same kind of stack (a headless labwc
+at 1280×720 as the outer host, kitty inside it), with a throwaway `HOME`:
+`waytty --desktop labwc`, `--desktop sway --isolate` and `--desktop kde
+--isolate` (Plasma 6.7.5). For each one: typing into foot, a click (labwc's
+root menu, sway focus, Plasma's launcher), then Ctrl+Alt+Shift+Q. After every
+quit, `pgrep` found no desktop process left, and `stty -a` matched the value
+from before the run. Error exits (`waytty -- nonexistent-cmd`,
+`--xkb-layout bogus`), SIGTERM during the probe, a frozen terminal
+(SIGSTOP on kitty) during heavy output, a missing `XDG_RUNTIME_DIR` and
+`WAYLAND_DEBUG=1` all left the terminal clean as well.
+
+Unit tests cover the encoder and chunker, the terminal input parser
+(including the legacy-mode ESC handling), the keymap and the quit
+combination: `cargo test`.
 
 ## License
 
