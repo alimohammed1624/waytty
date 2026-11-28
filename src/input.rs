@@ -65,6 +65,7 @@ pub fn handle_term_event<G: Guest>(g: &mut G, ev: TermEvent) {
         }
         TermEvent::CellPixels { width, height } => {
             let term = &mut g.core().term;
+            term.set_cell_px((width, height));
             if term.awaiting_cell_size {
                 term.awaiting_cell_size = false;
                 let ws = term.tty.winsize();

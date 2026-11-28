@@ -1,9 +1,16 @@
 //! Kitty graphics protocol encoder.
 //!
-//! The screen is one image, transmitted and placed once (`a=T`). Afterwards
-//! only damaged rectangles are sent, patched into the image's root frame with
-//! frame editing (`a=f,r=1`). Pixel data is raw RGB (`f=24`), zlib compressed
-//! (`o=z`), base64 encoded and split into chunks of at most 4096 bytes.
+//! The screen is a grid of tile images (one image when the output is scaled),
+//! transmitted and placed once (`a=T`). Afterwards only damaged rectangles
+//! are sent, patched into a tile's root frame with frame editing
+//! (`a=f,r=1`), or the whole tile is sent again when most of it changed.
+//! Pixel data is raw RGB (`f=24`), zlib compressed (`o=z`), base64 encoded
+//! and split into chunks of at most 4096 bytes.
+//!
+//! Tiles because kitty's cost for a frame edit grows with the size of the
+//! image edited, not of the patch: it recomposes and re-uploads the whole
+//! frame. Measured with kitty 0.51 on a 2560x1424 image: 4-7 ms per 64x32
+//! patch, against 0.2-0.3 ms on a 320x304 tile.
 //!
 //! Frame edits are always sent as a single chunk: kitty 0.48 mishandles
 //! chunked (`m=1`) frame edits and replaces the whole image with the patch,
@@ -34,6 +41,11 @@ impl Rect {
     }
     pub fn area(&self) -> u64 {
         self.w as u64 * self.h as u64
+    }
+    pub fn intersect(&self, o: &Rect) -> Option<Rect> {
+        let (x0, y0) = (self.x.max(o.x), self.y.max(o.y));
+        let (x1, y1) = ((self.x + self.w).min(o.x + o.w), (self.y + self.h).min(o.y + o.h));
+        (x1 > x0 && y1 > y0).then(|| Rect::new(x0, y0, x1 - x0, y1 - y0))
     }
     pub fn union(&self, o: &Rect) -> Rect {
         let x0 = self.x.min(o.x);
@@ -118,8 +130,13 @@ pub fn patch(id: u32, r: Rect, rgb_z: &[u8], out: &mut Vec<Vec<u8>>) {
 
 /// Encode rectangle `r` of an XRGB8888 buffer as one or more single-chunk
 /// frame edits of image `id`. Returns the number of edits emitted.
+///
+/// `origin` is where image `id` starts in the buffer: `r` is in buffer
+/// coordinates, the edits in the image's own.
+#[allow(clippy::too_many_arguments)]
 pub fn encode_patches(
     id: u32,
+    origin: (u32, u32),
     pixels: &[u32],
     stride_px: usize,
     r: Rect,
@@ -133,7 +150,7 @@ pub fn encode_patches(
     crate::profile::time(crate::profile::CONVERT, || xrgb_to_rgb(pixels, stride_px, r, scratch));
     let z = crate::profile::time(crate::profile::ZLIB, || zlib(scratch, level));
     if z.len() <= RAW_PER_CHUNK || r.area() == 1 {
-        patch(id, r, &z, out);
+        patch(id, Rect::new(r.x - origin.0, r.y - origin.1, r.w, r.h), &z, out);
         return 1;
     }
     // Split into pieces that should fit, with some headroom for variance.
@@ -144,7 +161,7 @@ pub fn encode_patches(
         let mut y = r.y;
         while y < r.y + r.h {
             let h = band.min(r.y + r.h - y);
-            n += encode_patches(id, pixels, stride_px, Rect::new(r.x, y, r.w, h), level, scratch, out);
+            n += encode_patches(id, origin, pixels, stride_px, Rect::new(r.x, y, r.w, h), level, scratch, out);
             y += h;
         }
     } else {
@@ -152,7 +169,7 @@ pub fn encode_patches(
         let mut x = r.x;
         while x < r.x + r.w {
             let w = part.min(r.x + r.w - x);
-            n += encode_patches(id, pixels, stride_px, Rect::new(x, r.y, w, 1), level, scratch, out);
+            n += encode_patches(id, origin, pixels, stride_px, Rect::new(x, r.y, w, 1), level, scratch, out);
             x += w;
         }
     }
@@ -216,48 +233,88 @@ pub fn merge_columns(mut rects: Vec<Rect>) -> Vec<Rect> {
     out
 }
 
-/// Encode rectangles of an XRGB8888 buffer as frame edits (see
-/// [`encode_patches`]), using several threads when there is a lot to do.
-/// The output is the same as encoding the rectangles in order on one thread.
+/// One piece of an update.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Job {
+    /// Frame edits of image `id`, which starts at `origin` in the buffer,
+    /// for buffer rectangle `r`.
+    Patch { id: u32, origin: (u32, u32), r: Rect },
+    /// Transmit buffer rectangle `r` as image `id` (replacing any image
+    /// with that id) and place it at cell `cell` (column, row).
+    Image { id: u32, r: Rect, cell: (u32, u32) },
+}
+
+/// Encode rectangles of an XRGB8888 buffer as frame edits of image `id`
+/// (see [`encode_patches`]).
+#[cfg(test)]
 pub fn encode_rects(id: u32, pixels: &[u32], stride_px: usize, rects: &[Rect], level: u32, out: &mut Vec<Vec<u8>>) {
+    let jobs: Vec<Job> = rects.iter().map(|&r| Job::Patch { id, origin: (0, 0), r }).collect();
+    encode_jobs(pixels, stride_px, &jobs, level, out);
+}
+
+fn encode_job(job: Job, pixels: &[u32], stride_px: usize, level: u32, scratch: &mut Vec<u8>, out: &mut Vec<Vec<u8>>) {
+    match job {
+        Job::Patch { id, origin, r } => {
+            encode_patches(id, origin, pixels, stride_px, r, level, scratch, out);
+        }
+        Job::Image { id, r, cell } => {
+            crate::profile::time(crate::profile::CONVERT, || xrgb_to_rgb(pixels, stride_px, r, scratch));
+            let z = crate::profile::time(crate::profile::ZLIB, || zlib(scratch, level));
+            out.push(format!("\x1b[{};{}H", cell.1 + 1, cell.0 + 1).into_bytes());
+            transmit_and_place(id, r.w, r.h, None, &z, out);
+        }
+    }
+}
+
+/// Encode an update, using several threads when there is a lot to do. The
+/// output is the same as encoding the jobs in order on one thread.
+pub fn encode_jobs(pixels: &[u32], stride_px: usize, jobs: &[Job], level: u32, out: &mut Vec<Vec<u8>>) {
     /// Below this many pixels a single thread is faster.
     const PARALLEL_MIN_PX: u64 = 128 * 1024;
-    /// Stripe height when splitting work between threads.
+    /// Stripe height when splitting frame edits between threads.
     const STRIPE_PX: u64 = 64 * 1024;
-    let total: u64 = rects.iter().map(|r| r.area()).sum();
+    let area = |j: &Job| match j {
+        Job::Patch { r, .. } | Job::Image { r, .. } => r.area(),
+    };
+    let total: u64 = jobs.iter().map(area).sum();
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
     if total < PARALLEL_MIN_PX || threads < 2 {
         let mut scratch = Vec::new();
-        for &r in rects {
-            encode_patches(id, pixels, stride_px, r, level, &mut scratch, out);
+        for &j in jobs {
+            encode_job(j, pixels, stride_px, level, &mut scratch, out);
         }
         return;
     }
-    // Cut every rectangle into horizontal stripes of about STRIPE_PX pixels:
+    // Cut frame edits into horizontal stripes of about STRIPE_PX pixels:
     // independent jobs whose outputs are concatenated in order.
-    let mut jobs: Vec<Rect> = Vec::new();
-    for &r in rects {
-        let rows = (STRIPE_PX / r.w.max(1) as u64).max(1) as u32;
-        let mut y = r.y;
-        while y < r.y + r.h {
-            let h = rows.min(r.y + r.h - y);
-            jobs.push(Rect::new(r.x, y, r.w, h));
-            y += h;
+    let mut split: Vec<Job> = Vec::new();
+    for &j in jobs {
+        match j {
+            Job::Patch { id, origin, r } => {
+                let rows = (STRIPE_PX / r.w.max(1) as u64).max(1) as u32;
+                let mut y = r.y;
+                while y < r.y + r.h {
+                    let h = rows.min(r.y + r.h - y);
+                    split.push(Job::Patch { id, origin, r: Rect::new(r.x, y, r.w, h) });
+                    y += h;
+                }
+            }
+            Job::Image { .. } => split.push(j),
         }
     }
     let next = std::sync::atomic::AtomicUsize::new(0);
     let profiling = crate::profile::on();
-    let slots: Vec<std::sync::Mutex<Option<Vec<Vec<u8>>>>> = (0..jobs.len()).map(|_| std::sync::Mutex::new(None)).collect();
+    let slots: Vec<std::sync::Mutex<Option<Vec<Vec<u8>>>>> = (0..split.len()).map(|_| std::sync::Mutex::new(None)).collect();
     let sums = std::thread::scope(|s| {
-        let workers: Vec<_> = (0..threads.min(jobs.len()))
+        let workers: Vec<_> = (0..threads.min(split.len()))
             .map(|_| {
                 s.spawn(|| {
                     let mut scratch = Vec::new();
                     loop {
                         let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let Some(&r) = jobs.get(i) else { break };
+                        let Some(&j) = split.get(i) else { break };
                         let mut segs = Vec::new();
-                        encode_patches(id, pixels, stride_px, r, level, &mut scratch, &mut segs);
+                        encode_job(j, pixels, stride_px, level, &mut scratch, &mut segs);
                         *slots[i].lock().unwrap() = Some(segs);
                     }
                     if profiling { crate::profile::take_encoder() } else { [0; 4] }
@@ -277,6 +334,18 @@ pub fn encode_rects(id: u32, pixels: &[u32], stride_px: usize, rects: &[Rect], l
             crate::profile::add(slot, std::time::Duration::from_nanos(total / n));
         }
     }
+}
+
+/// Image ids of the screen's tiles: `tile_ids(image_id).start + n` for
+/// tile n. Derived from the main image id (which carries the pid).
+pub fn tile_ids(image_id: u32) -> std::ops::Range<u32> {
+    let base = 0x5800_0000 | ((image_id & 0xfff) << 12);
+    base..base + 0x1000
+}
+
+/// Delete the images with ids in `ids` and free their data.
+pub fn delete_range(ids: std::ops::Range<u32>) -> Vec<u8> {
+    format!("\x1b_Ga=d,d=R,x={},y={},q=2\x1b\\", ids.start, ids.end - 1).into_bytes()
 }
 
 /// Delete image `id` and free its data.
@@ -445,7 +514,7 @@ mod tests {
         let r = Rect::new(10, 20, 250, 150);
         let mut out = Vec::new();
         let mut scratch = Vec::new();
-        let n = encode_patches(7, &pixels, w as usize, r, 1, &mut scratch, &mut out);
+        let n = encode_patches(7, (0, 0), &pixels, w as usize, r, 1, &mut scratch, &mut out);
         assert!(n > 10);
         assert_eq!(n, out.len());
         // Reassemble and compare against the source.
@@ -473,7 +542,7 @@ mod tests {
     fn compressible_patch_is_one_command() {
         let pixels = vec![0x00336699u32; 400 * 300];
         let mut out = Vec::new();
-        let n = encode_patches(1, &pixels, 400, Rect::new(0, 0, 400, 300), 1, &mut Vec::new(), &mut out);
+        let n = encode_patches(1, (0, 0), &pixels, 400, Rect::new(0, 0, 400, 300), 1, &mut Vec::new(), &mut out);
         assert_eq!(n, 1);
         decode_patch(&out[0]);
     }
@@ -538,7 +607,7 @@ mod tests {
             let mut y = r.y;
             while y < r.y + r.h {
                 let hh = rows.min(r.y + r.h - y);
-                encode_patches(3, &pixels, w as usize, Rect::new(r.x, y, r.w, hh), 1, &mut scratch, &mut serial);
+                encode_patches(3, (0, 0), &pixels, w as usize, Rect::new(r.x, y, r.w, hh), 1, &mut scratch, &mut serial);
                 y += hh;
             }
         }

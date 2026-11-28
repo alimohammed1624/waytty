@@ -23,6 +23,8 @@ use smithay::{
     wayland::presentation::Refresh,
 };
 
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+
 use crate::guest::{Core, Guest};
 use crate::keymap::evdev;
 use crate::kitty::Rect;
@@ -69,6 +71,9 @@ impl Guest for State {
             && let Some(damage) = self.render_direct(w, h)
         {
             self.core.term.note_render(t_render.elapsed(), true);
+            if self.direct.wants_recheck() {
+                self.core.term.needs_redraw = true;
+            }
             let mut feedback = OutputPresentationFeedback::new(&self.output);
             for window in self.space.elements() {
                 window.take_presentation_feedback(&mut feedback, |_, _| Some(self.output.clone()), |_, _| {
@@ -315,20 +320,66 @@ impl State {
     /// The output is exactly one window whose surface is a dmabuf the size
     /// of the output, with nothing on top: read it without Pixman.
     fn render_direct(&mut self, w: u32, h: u32) -> Option<Vec<Rect>> {
-        let mut windows = self.space.elements();
-        let window = windows.next()?;
-        if windows.next().is_some() || self.space.element_location(window)? != (0, 0).into() || window.geometry().loc != (0, 0).into() {
-            return None;
-        }
-        let surface = window.toplevel()?.wl_surface().clone();
-        if !smithay::wayland::compositor::get_children(&surface).is_empty()
-            || PopupManager::popups_for_surface(&surface).next().is_some()
-        {
-            return None;
-        }
+        let surface = match self.direct_surface() {
+            Ok(s) => s,
+            Err(why) => {
+                self.direct.note(Some(why));
+                return None;
+            }
+        };
         let fb_img = self.fb.as_mut()?;
         let stride_px = fb_img.stride() / 4;
         let fb: &mut [u32] = unsafe { std::slice::from_raw_parts_mut(fb_img.data(), stride_px * fb_img.height()) };
         self.direct.read(&surface, (w, h), fb, stride_px)
+    }
+
+    /// The surface that is the whole output: the topmost surface with a
+    /// buffer in the only window's surface tree, at the window's origin.
+    /// KWin 6.8 draws its output into a subsurface, above a single-pixel
+    /// background on the toplevel and below empty subsurfaces it keeps for
+    /// overlay planes. `DirectReadback::read` checks that it is a dmabuf of
+    /// the output's size, which then hides everything below it.
+    fn direct_surface(&self) -> Result<WlSurface, &'static str> {
+        use smithay::wayland::compositor::{SubsurfaceCachedState, TraversalAction, with_surface_tree_downward};
+        let mut windows = self.space.elements();
+        let window = windows.next().ok_or("no window")?;
+        if windows.next().is_some() {
+            return Err("more than one window");
+        }
+        if self.space.element_location(window) != Some((0, 0).into()) || window.geometry().loc != (0, 0).into() {
+            return Err("window not at the origin");
+        }
+        let root = window.toplevel().ok_or("not a toplevel")?.wl_surface().clone();
+        if PopupManager::popups_for_surface(&root).next().is_some() {
+            return Err("window has popups");
+        }
+        // Every surface of the tree with its position, nearest first.
+        let mut tree: Vec<(WlSurface, Point<i32, Logical>)> = Vec::new();
+        let offset = |states: &smithay::wayland::compositor::SurfaceData, at: Point<i32, Logical>| {
+            if states.role == Some("subsurface") {
+                at + states.cached_state.get::<SubsurfaceCachedState>().current().location
+            } else {
+                at
+            }
+        };
+        with_surface_tree_downward(
+            &root,
+            Point::<i32, Logical>::from((0, 0)),
+            |_, states, at| TraversalAction::DoChildren(offset(states, *at)),
+            |surface, states, at| tree.push((surface.clone(), offset(states, *at))),
+            |_, _, _| true,
+        );
+        for (surface, at) in tree {
+            let mapped =
+                smithay::backend::renderer::utils::with_renderer_surface_state(&surface, |s| s.buffer().is_some()).unwrap_or(false);
+            if !mapped {
+                continue;
+            }
+            if at != (0, 0).into() {
+                return Err("a surface is above the output's surface");
+            }
+            return Ok(surface);
+        }
+        Err("no buffer")
     }
 }

@@ -148,12 +148,37 @@ struct Cli {
     command: Vec<OsString>,
 }
 
+/// Signals the event loop handles (through a signalfd).
+const HANDLED_SIGNALS: [Signal; 6] =
+    [Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP, Signal::SIGQUIT, Signal::SIGWINCH, Signal::SIGCHLD];
+
+/// Block the handled signals in this thread, so every thread started later
+/// inherits the mask. A signalfd only sees a process-directed signal while
+/// every thread blocks it: the kernel delivers it to any thread that
+/// doesn't, where SIGWINCH and SIGCHLD are ignored and the termination
+/// signals kill waytty with the terminal left raw. zbus (the desktop
+/// picker's logind query, GNOME's D-Bus calls) starts threads that live
+/// until exit, so this must run before any D-Bus connection is made.
+/// Children get a clean mask: std's spawn and the session's pre_exec reset it.
+fn block_signals() {
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        for sig in HANDLED_SIGNALS {
+            libc::sigaddset(&mut set, sig as libc::c_int);
+        }
+        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+    }
+}
+
 fn main() {
     profile::init();
     let cli = Cli::parse();
     // Before the terminal is touched; re-executes on success.
     let update_note = update::maybe_update(cli.no_update);
     profile::mark("update_check");
+    // Before any thread exists (see block_signals).
+    block_signals();
     let mut cleanup = Cleanup::default();
     let code = match run(cli, update_note, &mut cleanup) {
         Ok(code) => {
@@ -317,18 +342,11 @@ fn run(cli: Cli, update_note: Option<String>, cleanup: &mut Cleanup) -> anyhow::
         cleanup.child_runtime = Some(gnome::prepare(&mut launch, &gnome_opts)?);
     }
 
-    // Block the termination signals (calloop delivers them through a
-    // signalfd) before the terminal goes raw, so a signal during the probe
+    // calloop delivers the signals through a signalfd; they have been
+    // blocked since startup (block_signals), so a signal during the probe
     // can't kill us with the terminal left raw. They are handled once the
-    // event loop runs. Threads started later inherit the mask.
-    let signals = Signals::new(&[
-        Signal::SIGINT,
-        Signal::SIGTERM,
-        Signal::SIGHUP,
-        Signal::SIGQUIT,
-        Signal::SIGWINCH,
-        Signal::SIGCHLD,
-    ])?;
+    // event loop runs.
+    let signals = Signals::new(&HANDLED_SIGNALS)?;
     tty::install_panic_hook();
 
     let tty = tty::Tty::open().context("a controlling terminal (/dev/tty) is required")?;
@@ -379,6 +397,9 @@ fn run(cli: Cli, update_note: Option<String>, cleanup: &mut Cleanup) -> anyhow::
         tracing::info!("output is {}x{} (--scale {})", term.size.0, term.size.1, cli.scale);
     }
     term.max_in_flight = cli.frames_in_flight as usize;
+    if let Some(cell) = probe.cell_px {
+        term.set_cell_px(cell);
+    }
     let setup = term.tty.setup_modes(kitty_kbd, term.image_id);
     term.writer.push(setup);
 
@@ -438,5 +459,20 @@ mod tests {
         assert_eq!(parse_kwin_version("kwin 6.10"), Some((6, 10)));
         assert_eq!(parse_kwin_version("garbage"), None);
         assert_eq!(parse_kwin_version(""), None);
+    }
+
+    /// Threads started after block_signals (zbus's, for one) must not take
+    /// SIGWINCH and the others away from the event loop's signalfd.
+    #[test]
+    fn later_threads_block_handled_signals() {
+        super::block_signals();
+        let blocked = std::thread::spawn(|| unsafe {
+            let mut cur: libc::sigset_t = std::mem::zeroed();
+            libc::pthread_sigmask(libc::SIG_BLOCK, std::ptr::null(), &mut cur);
+            super::HANDLED_SIGNALS.iter().all(|&s| libc::sigismember(&cur, s as libc::c_int) == 1)
+        })
+        .join()
+        .unwrap();
+        assert!(blocked);
     }
 }

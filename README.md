@@ -246,9 +246,11 @@ switches to OpenGL, which came out black on a virtio-gpu VM). Without a
 usable render node (a VM without a GPU, say), KWin 6.8+ can't run nested;
 the log says so.
 
-KWin repaints (and with OpenGL, reports as damaged) the whole output on most
-updates. waytty diffs every frame against what the terminal shows, so a typed
-character still costs about 1 KB, not the 0.6–1 MB of a full 1264×680 frame.
+KWin 6.8 draws its output into a subsurface of its window, above a
+single-pixel background that it re-commits (damaging the whole output) on most
+updates. waytty reads that subsurface directly with its own, accurate damage,
+and diffs every frame against what the terminal shows, so a typed character
+costs well under 1 KB at any window size.
 
 **Plasma's Sleep, Restart and Shut Down act on the real machine**, like on a
 local login. On a remote box that is normally what you want; just know that
@@ -468,7 +470,11 @@ the default log in `~/.local/state/waytty/` instead.
 * **Output.** The output's size is the terminal's text area in pixels:
   `TIOCGWINSZ` `ws_xpixel`/`ws_ypixel`, or the `CSI 14 t` / `CSI 16 t` replies
   if the kernel doesn't know. No rows are reserved. On `SIGWINCH` the output
-  mode changes and every window is reconfigured.
+  mode changes and every window is reconfigured. The signals waytty handles
+  are blocked before any thread starts: a thread that doesn't block them
+  (zbus, used to look up your desktop with logind, starts some) would receive
+  `SIGWINCH` instead of waytty's event loop, and the desktop wouldn't follow
+  the terminal's size.
 * **Probing.** At startup waytty sends a kitty graphics query (`a=q`), a kitty
   keyboard query, the two pixel-size queries and then DA1. Every terminal
   answers DA1, so its reply ends the wait. waytty never trusts environment
@@ -476,28 +482,38 @@ the default log in `~/.local/state/waytty/` instead.
   the other end.
 * **Rendering.** Smithay renders the window stack with Pixman into an
   offscreen XRGB buffer. Its damage tracker reports which rectangles changed.
-  When the whole output is one dmabuf window (a nested KWin 6.8+), waytty
-  skips Pixman and copies the damaged rectangles straight out of the buffer
-  with SSE4.1 streaming loads: GPU buffers are mapped write-combined, and
-  plain loads read them at about 46 MB/s on an AMD Strix Halo against
-  1.4 GB/s streamed.
+  When the whole output is one dmabuf window (a nested KWin 6.8+: the
+  topmost surface with a buffer in the only window's tree is an output-sized
+  dmabuf), waytty skips Pixman and copies the damaged rectangles straight out
+  of the buffer with SSE4.1 streaming loads: GPU buffers are mapped
+  write-combined, and plain loads read them at about 46 MB/s on an AMD Strix
+  Halo against 1.4 GB/s streamed. Each rectangle is read again on the next
+  frame, in case the GPU was still drawing it (some VMs' GPUs attach no
+  fence to the buffer); the log says when this direct path is on or off, and
+  why.
 * **Diffing.** waytty keeps a copy of what the terminal shows and compares
   every damaged rectangle with it in 32 px tiles; only tiles that really
   changed are sent. KWin with OpenGL reports the whole output as damaged on
   every frame, so without this a typed character cost a full frame.
-* **Encoding.** The first frame is sent once as an image (`a=T`) and placed at
-  the top-left without moving the cursor. After that, only damaged rectangles
-  are sent, as edits to that image's root frame (`a=f,r=1,X=1`). Pixels are
-  raw RGB (`f=24`), zlib-compressed (`o=z`), base64-encoded, with `q=2` to
-  suppress replies. Each update is wrapped in synchronized output (mode 2026).
+* **Encoding.** The screen is a grid of tile images of about 320×300 pixels,
+  each a whole number of cells, sent once (`a=T`) and placed at their cells
+  without moving the cursor. After that, only damaged rectangles are sent, as
+  edits to the root frame of the tiles they touch (`a=f,r=1,X=1`), or a tile
+  is sent again whole when most of it changed. Tiles because kitty's cost for
+  a frame edit grows with the size of the image edited, not of the edit: on a
+  2560×1424 image each edit took 4–7 ms, so a large update (hundreds of
+  edits) took seconds; on a tile it takes 0.2–0.3 ms. Pixels are raw RGB
+  (`f=24`), zlib-compressed (`o=z`), base64-encoded, with `q=2` to suppress
+  replies. Each update is wrapped in synchronized output (mode 2026). The
+  tiles follow the cell size from `CSI 16 t`, asked again on every resize.
   * kitty 0.48 mishandles frame edits split into several chunks (`m=1`): it
     replaces the whole image with the patch and stretches it over the
     placement. So waytty sends every frame edit as one chunk of at most 4096
     base64 bytes, and splits larger rectangles into bands until each band fits.
     The full-frame `a=T` transmit is chunked normally.
   * Large updates are compressed in horizontal stripes on several threads.
-  * With `--scale` below 1 the image is placed over the whole text area
-    (`c=`, `r=`), so the terminal scales it up.
+  * With `--scale` below 1 the screen is one image, placed over the whole
+    text area (`c=`, `r=`), so the terminal scales it up.
 * **Backpressure.** waytty writes through its own non-blocking file
   description of `/dev/tty`. Each frame ends with a tiny kitty graphics query
   whose image id carries a frame sequence number, which the terminal echoes

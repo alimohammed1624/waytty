@@ -134,6 +134,10 @@ pub fn apply_resize<G: Guest>(g: &mut G, w: u32, h: u32) {
 fn on_sigwinch<G: Guest>(g: &mut G) {
     let ws = g.core().term.tty.winsize();
     if ws.xpixel > 0 && ws.ypixel > 0 {
+        // The cell size (the tiles line up with cells) may have changed too.
+        let term = &mut g.core().term;
+        term.writer.push(b"\x1b[16t".to_vec());
+        term.kick_writer();
         apply_resize(g, ws.xpixel as u32, ws.ypixel as u32);
     } else {
         // Ask the terminal; the replies are handled in handle_term_event.

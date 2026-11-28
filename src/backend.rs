@@ -85,8 +85,12 @@ pub struct TermBackend {
     pub zlib_level: u32,
     pub image_id: u32,
 
+    /// The terminal's cell size in pixels, from `CSI 16 t`.
+    pub cell_px: Option<(u32, u32)>,
     /// Size of the image on the terminal, once one was sent.
     image_size: Option<(u32, u32)>,
+    /// The tiles the image is sent as; None while it is one image.
+    grid: Option<Grid>,
     /// Next frame must transmit the whole image (startup / resize).
     full_pending: bool,
 
@@ -135,7 +139,9 @@ impl TermBackend {
             max_fps: max_fps.max(1),
             zlib_level,
             image_id: 0x5754_0000 | (std::process::id() & 0xffff),
+            cell_px: None,
             image_size: None,
+            grid: None,
             full_pending: true,
             needs_redraw: true,
             flights: VecDeque::new(),
@@ -301,6 +307,34 @@ impl TermBackend {
         self.needs_redraw = true;
     }
 
+    /// The terminal reported its cell size. The tiles line up with the
+    /// cells, so a new size (a font size change) means sending everything.
+    pub fn set_cell_px(&mut self, cell: (u32, u32)) {
+        if cell.0 == 0 || cell.1 == 0 || self.cell_px == Some(cell) {
+            return;
+        }
+        self.cell_px = Some(cell);
+        if self.image_size.is_some() {
+            self.full_pending = true;
+            self.needs_redraw = true;
+        }
+    }
+
+    /// The tile grid for an image of `size` at the top left of the screen,
+    /// or None to send one image (scaled output, unknown cell size).
+    fn make_grid(&self, size: (u32, u32)) -> Option<Grid> {
+        if self.size != self.term_px {
+            return None;
+        }
+        let ws = self.tty.winsize();
+        let cells = (ws.cols as u32, ws.rows as u32);
+        if cells.0 == 0 || cells.1 == 0 {
+            return None;
+        }
+        let cell = self.cell_px.unwrap_or((self.term_px.0 / cells.0, self.term_px.1 / cells.1));
+        Grid::new(size, cells, cell, kitty::tile_ids(self.image_id).start)
+    }
+
     /// How long the main loop may sleep before `tick` has work to do.
     pub fn next_timeout(&self) -> Option<Duration> {
         let mut t: Option<Duration> = None;
@@ -409,25 +443,35 @@ impl TermBackend {
         let rects;
         if full {
             if self.image_size.is_some() {
-                segs.push(kitty::delete(self.image_id));
+                match self.grid.take() {
+                    Some(g) => segs.extend((0..g.tiles.len() as u32).map(|i| kitty::delete(g.first_id + i))),
+                    None => segs.push(kitty::delete(self.image_id)),
+                }
             }
             segs.push(b"\x1b[2J\x1b[H".to_vec());
             self.shown.clear();
             for row in 0..h as usize {
                 self.shown.extend_from_slice(&pixels[row * stride_px..row * stride_px + w as usize]);
             }
-            profile::time(profile::CONVERT, || kitty::xrgb_to_rgb(pixels, stride_px, Rect::new(0, 0, w, h), &mut self.rgb));
-            let z = profile::time(profile::ZLIB, || kitty::zlib(&self.rgb, self.zlib_level));
-            // Scaled down: stretch the image over the whole text area.
-            let cells = (self.size != self.term_px).then(|| {
-                let ws = self.tty.winsize();
-                (ws.cols as u32, ws.rows as u32)
-            });
-            kitty::transmit_and_place(self.image_id, w, h, cells.filter(|c| c.0 > 0 && c.1 > 0), &z, &mut segs);
+            self.grid = self.make_grid(size);
+            if let Some(g) = &self.grid {
+                let jobs: Vec<kitty::Job> = (0..g.tiles.len()).map(|i| g.image_job(i)).collect();
+                kitty::encode_jobs(pixels, stride_px, &jobs, self.zlib_level, &mut segs);
+                rects = jobs.len();
+            } else {
+                profile::time(profile::CONVERT, || kitty::xrgb_to_rgb(pixels, stride_px, Rect::new(0, 0, w, h), &mut self.rgb));
+                let z = profile::time(profile::ZLIB, || kitty::zlib(&self.rgb, self.zlib_level));
+                // Scaled down: stretch the image over the whole text area.
+                let cells = (self.size != self.term_px).then(|| {
+                    let ws = self.tty.winsize();
+                    (ws.cols as u32, ws.rows as u32)
+                });
+                kitty::transmit_and_place(self.image_id, w, h, cells.filter(|c| c.0 > 0 && c.1 > 0), &z, &mut segs);
+                rects = 1;
+            }
             self.full_pending = false;
             self.image_size = Some(size);
             self.stats.full_frames += 1;
-            rects = 1;
         } else {
             let t = prof.then(Instant::now);
             let mut changed = Vec::new();
@@ -452,7 +496,11 @@ impl TermBackend {
             if prof {
                 self.prof.sent_px = merged.iter().map(|r| r.area()).sum();
             }
-            kitty::encode_rects(self.image_id, pixels, stride_px, &merged, self.zlib_level, &mut segs);
+            let jobs = match &self.grid {
+                Some(g) => g.update_jobs(&merged),
+                None => merged.iter().map(|&r| kitty::Job::Patch { id: self.image_id, origin: (0, 0), r }).collect(),
+            };
+            kitty::encode_jobs(pixels, stride_px, &jobs, self.zlib_level, &mut segs);
         }
         segs.push(b"\x1b[?2026l".to_vec());
         self.ack_seq = self.ack_seq.wrapping_add(1);
@@ -509,6 +557,77 @@ impl TermBackend {
     }
 }
 
+/// Tile size to aim for, in pixels; tiles are a whole number of cells.
+const TILE_PX: (u32, u32) = (320, 300);
+
+/// The screen as a grid of images, each a whole number of cells, so kitty's
+/// per-edit cost (which grows with the image edited) stays small.
+#[derive(Debug, Clone, PartialEq)]
+struct Grid {
+    /// Each tile's rectangle in the image and the cell (column, row) it is
+    /// placed at.
+    tiles: Vec<(Rect, (u32, u32))>,
+    /// Image id of tile 0; tile n is `first_id + n`.
+    first_id: u32,
+}
+
+impl Grid {
+    /// Tiles for an image of `size` placed at the top left cell of a
+    /// terminal with `cells` (columns, rows) of `cell` pixels. Tiles start
+    /// inside the text area; the last column and row of tiles reach to the
+    /// image's edge (kitty reports its padding as part of the pixel size).
+    fn new(size: (u32, u32), cells: (u32, u32), cell: (u32, u32), first_id: u32) -> Option<Grid> {
+        let ((w, h), (cols, rows), (cw, ch)) = (size, cells, cell);
+        if w == 0 || h == 0 || cw == 0 || ch == 0 || cols == 0 || rows == 0 {
+            return None;
+        }
+        let per = (((TILE_PX.0 + cw / 2) / cw).max(1), ((TILE_PX.1 + ch / 2) / ch).max(1));
+        let (tw, th) = (per.0 * cw, per.1 * ch);
+        let nx = (cols * cw).min(w).div_ceil(tw);
+        let ny = (rows * ch).min(h).div_ceil(th);
+        if nx * ny > 0x1000 {
+            return None;
+        }
+        let mut tiles = Vec::with_capacity((nx * ny) as usize);
+        for ty in 0..ny {
+            for tx in 0..nx {
+                let (x, y) = (tx * tw, ty * th);
+                let x1 = if tx + 1 == nx { w } else { x + tw };
+                let y1 = if ty + 1 == ny { h } else { y + th };
+                tiles.push((Rect::new(x, y, x1 - x, y1 - y), (tx * per.0, ty * per.1)));
+            }
+        }
+        Some(Grid { tiles, first_id })
+    }
+
+    /// Send tile `i` whole.
+    fn image_job(&self, i: usize) -> kitty::Job {
+        let (r, cell) = self.tiles[i];
+        kitty::Job::Image { id: self.first_id + i as u32, r, cell }
+    }
+
+    /// Jobs that send the changed rectangles: frame edits of the tiles they
+    /// touch, or a tile whole when most of it changed.
+    fn update_jobs(&self, changed: &[Rect]) -> Vec<kitty::Job> {
+        let mut jobs = Vec::new();
+        let mut parts = Vec::new();
+        for (i, (t, _)) in self.tiles.iter().enumerate() {
+            parts.clear();
+            parts.extend(changed.iter().filter_map(|r| r.intersect(t)));
+            if parts.is_empty() {
+                continue;
+            }
+            if parts.iter().map(|r| r.area()).sum::<u64>() * 2 >= t.area() {
+                jobs.push(self.image_job(i));
+            } else {
+                let id = self.first_id + i as u32;
+                jobs.extend(parts.iter().map(|&r| kitty::Job::Patch { id, origin: (t.x, t.y), r }));
+            }
+        }
+        jobs
+    }
+}
+
 /// The output size for a terminal of `px` pixels at `scale`.
 pub fn scaled(px: (u32, u32), scale: f64) -> (u32, u32) {
     if scale >= 1.0 {
@@ -556,6 +675,46 @@ mod tests {
         assert_eq!(scaled((1264, 680), 1.0), (1264, 680));
         assert_eq!(scaled((1264, 680), 0.5), (632, 340));
         assert_eq!(scaled((3, 1), 0.25), (1, 1));
+    }
+
+    #[test]
+    fn grid_lines_up_with_cells() {
+        // 1916x1052 px, 212x52 cells of 9x20: padding goes to the last tiles.
+        let g = Grid::new((1916, 1052), (212, 52), (9, 20), 100).unwrap();
+        let per = (36, 15); // 324x300 px
+        assert_eq!(g.tiles[0], (Rect::new(0, 0, 324, 300), (0, 0)));
+        assert_eq!(g.tiles[1], (Rect::new(324, 0, 324, 300), (per.0, 0)));
+        // Tiles cover the image exactly, without overlap.
+        let area: u64 = g.tiles.iter().map(|(r, _)| r.area()).sum();
+        assert_eq!(area, 1916 * 1052);
+        for (r, cell) in &g.tiles {
+            assert_eq!((r.x, r.y), (cell.0 * 9, cell.1 * 20));
+            assert!(cell.0 < 212 && cell.1 < 52);
+            assert!(r.x + r.w <= 1916 && r.y + r.h <= 1052);
+        }
+        assert_eq!(g.tiles.last().unwrap().0, Rect::new(1620, 900, 296, 152));
+        // An image smaller than the screen (a stream not resized yet).
+        let g = Grid::new((600, 400), (212, 52), (9, 20), 0).unwrap();
+        assert_eq!(g.tiles.iter().map(|(r, _)| r.area()).sum::<u64>(), 600 * 400);
+        assert!(Grid::new((600, 400), (0, 52), (9, 20), 0).is_none());
+    }
+
+    #[test]
+    fn grid_updates_patch_or_resend_tiles() {
+        let g = Grid::new((640, 600), (80, 30), (8, 20), 10).unwrap();
+        assert_eq!(g.tiles.len(), 4);
+        // A small change in tile 3 becomes an edit in that tile's coordinates.
+        let jobs = g.update_jobs(&[Rect::new(330, 310, 10, 10)]);
+        assert_eq!(jobs, vec![kitty::Job::Patch { id: 13, origin: (320, 300), r: Rect::new(330, 310, 10, 10) }]);
+        // A change across a tile border is split; most of tile 0 is resent.
+        let jobs = g.update_jobs(&[Rect::new(0, 0, 330, 250)]);
+        assert_eq!(
+            jobs,
+            vec![
+                kitty::Job::Image { id: 10, r: Rect::new(0, 0, 320, 300), cell: (0, 0) },
+                kitty::Job::Patch { id: 11, origin: (320, 0), r: Rect::new(320, 0, 10, 250) },
+            ]
+        );
     }
 
     #[test]

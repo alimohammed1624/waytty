@@ -35,6 +35,7 @@ fn teardown_sequence(kitty_kbd: bool, image_id: u32) -> Vec<u8> {
     s.extend_from_slice(b"\x1b[?2026l"); // in case we died mid-frame
     if image_id != 0 {
         s.extend_from_slice(&kitty::delete(image_id));
+        s.extend_from_slice(&kitty::delete_range(kitty::tile_ids(image_id)));
     }
     s.extend_from_slice(b"\x1b[?1004l\x1b[?1016l\x1b[?1006l\x1b[?1003l");
     if kitty_kbd {

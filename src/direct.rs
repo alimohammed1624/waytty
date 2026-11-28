@@ -29,6 +29,10 @@ pub struct DirectReadback {
     last: Option<(WlSurface, CommitCounter)>,
     maps: Vec<(WeakDmabuf, DmabufMapping)>,
     row: Vec<u32>,
+    /// Why the last frame didn't qualify (logged when it changes).
+    declined: Option<&'static str>,
+    /// What the previous read copied, to copy again next time (see `read`).
+    recheck: Vec<Rect>,
 }
 
 impl DirectReadback {
@@ -36,6 +40,12 @@ impl DirectReadback {
     /// by something else in between).
     pub fn invalidate(&mut self) {
         self.last = None;
+        self.recheck.clear();
+    }
+
+    /// The previous read has rectangles to copy again: render another frame.
+    pub fn wants_recheck(&self) -> bool {
+        !self.recheck.is_empty()
     }
 
     pub fn is_active(&self) -> bool {
@@ -46,20 +56,37 @@ impl DirectReadback {
     /// pixels). Returns the damage, or None if the surface doesn't qualify
     /// (then nothing was touched).
     pub fn read(&mut self, surface: &WlSurface, size: (u32, u32), fb: &mut [u32], fb_stride: usize) -> Option<Vec<Rect>> {
+        let r = self.try_read(surface, size, fb, fb_stride);
+        self.note(r.as_ref().err().copied());
+        r.ok()
+    }
+
+    /// Log when the direct path starts or stops being used, and why.
+    pub fn note(&mut self, declined: Option<&'static str>) {
+        if declined != self.declined {
+            match declined {
+                Some(why) => tracing::info!("direct dmabuf readback off: {why}"),
+                None => tracing::info!("direct dmabuf readback on"),
+            }
+            self.declined = declined;
+        }
+    }
+
+    fn try_read(&mut self, surface: &WlSurface, size: (u32, u32), fb: &mut [u32], fb_stride: usize) -> Result<Vec<Rect>, &'static str> {
         let (w, h) = size;
         let since = self.last.as_ref().filter(|(s, _)| s == surface).map(|(_, c)| *c);
         let (dmabuf, commit, damage) = with_renderer_surface_state(surface, |s| {
             if s.buffer_scale() != 1 || s.buffer_transform() != Transform::Normal {
-                return None;
+                return Err("buffer scale or transform");
             }
-            let view = s.view()?;
+            let view = s.view().ok_or("no buffer")?;
             if view.dst.w != w as i32 || view.dst.h != h as i32 || view.src.loc.x != 0.0 || view.src.loc.y != 0.0 {
-                return None;
+                return Err("surface size differs from the output");
             }
             if view.src.size.w != w as f64 || view.src.size.h != h as f64 {
-                return None;
+                return Err("buffer is cropped or scaled");
             }
-            let dmabuf = get_dmabuf(s.buffer()?).ok()?.clone();
+            let dmabuf = get_dmabuf(s.buffer().ok_or("no buffer")?).map_err(|_| "not a dmabuf")?.clone();
             let damage: Vec<Rect> = s
                 .damage_since(since)
                 .iter()
@@ -71,35 +98,44 @@ impl DirectReadback {
                     (x1 > x0 && y1 > y0).then(|| Rect::new(x0, y0, x1 - x0, y1 - y0))
                 })
                 .collect();
-            Some((dmabuf, s.current_commit(), damage))
-        })??;
-        let damage = if since.is_none() { vec![Rect::new(0, 0, w, h)] } else { damage };
+            Ok((dmabuf, s.current_commit(), damage))
+        })
+        .ok_or("no renderer state")??;
+        let fresh = if since.is_none() { vec![Rect::new(0, 0, w, h)] } else { damage };
 
         let fmt = dmabuf.format();
-        let convert = converter(fmt.code)?;
+        let convert = converter(fmt.code).ok_or("unsupported format")?;
         let bsize = dmabuf.size();
         if dmabuf.num_planes() != 1 || fmt.modifier != Modifier::Linear || (bsize.w, bsize.h) != (w as i32, h as i32) {
-            return None;
+            return Err("not a single linear plane of the output's size");
         }
-        let stride = dmabuf.strides().next()? as usize;
+        let stride = dmabuf.strides().next().ok_or("no stride")? as usize;
         if stride < w as usize * 4 || fb.len() < fb_stride * (h as usize - 1) + w as usize {
-            return None;
+            return Err("bad stride");
         }
 
         self.maps.retain(|(d, _)| !d.is_gone());
         let idx = match self.maps.iter().position(|(d, _)| d.upgrade().as_ref() == Some(&dmabuf)) {
             Some(i) => i,
             None => {
-                let map = dmabuf.map_plane(0, DmabufMappingMode::READ).ok()?;
+                let map = dmabuf.map_plane(0, DmabufMappingMode::READ).map_err(|_| "mapping failed")?;
                 self.maps.push((dmabuf.weak(), map));
                 self.maps.len() - 1
             }
         };
         let map = &self.maps[idx].1;
         if map.length() < stride * (h as usize - 1) + w as usize * 4 {
-            return None;
+            return Err("mapping too small");
         }
         let base = map.ptr() as *const u8;
+
+        // Without an implicit fence on the buffer (seen with virtio-gpu
+        // native contexts), the GPU may still be drawing when the commit is
+        // applied, so a read can see the previous frame. Copy each damaged
+        // rectangle once more on the next frame; the backend's diff drops it
+        // if nothing changed.
+        let mut damage = std::mem::replace(&mut self.recheck, fresh.clone());
+        damage.extend(fresh);
 
         let _ = dmabuf.sync_plane(0, DmabufSyncFlags::START | DmabufSyncFlags::READ);
         for r in &damage {
@@ -114,7 +150,7 @@ impl DirectReadback {
         }
         let _ = dmabuf.sync_plane(0, DmabufSyncFlags::END | DmabufSyncFlags::READ);
         self.last = Some((surface.clone(), commit));
-        Some(damage)
+        Ok(damage)
     }
 }
 
