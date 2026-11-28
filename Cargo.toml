@@ -22,5 +22,9 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 zbus = { version = "5", default-features = false, features = ["blocking-api", "async-io"] }
 
+[dev-dependencies]
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+
 [profile.release]
 debug = 1

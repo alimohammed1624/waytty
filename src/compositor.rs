@@ -333,8 +333,9 @@ impl State {
         self.direct.read(&surface, black_beneath, (w, h), fb, stride_px)
     }
 
-    /// The surface that is the whole output: the topmost surface with a
-    /// buffer in the only window's surface tree, at the window's origin.
+    /// The surface that is the whole output: the topmost surface Smithay
+    /// draws in the only window's surface tree (see `drawn_surfaces`), at the
+    /// window's origin.
     /// KWin 6.8 draws its output into a subsurface, above a single-pixel
     /// background on the toplevel and below empty subsurfaces it keeps for
     /// overlay planes. `DirectReadback::read` checks that it is a dmabuf of
@@ -347,9 +348,6 @@ impl State {
     /// KWin 6.8 draws into an alpha format (AR30) and declares no opaque
     /// region.
     fn direct_surface(&self, w: u32, h: u32) -> Result<(WlSurface, bool), &'static str> {
-        use smithay::backend::renderer::utils::with_renderer_surface_state;
-        use smithay::wayland::compositor::{SubsurfaceCachedState, TraversalAction, with_surface_tree_downward};
-        use smithay::wayland::single_pixel_buffer::get_single_pixel_buffer;
         let mut windows = self.space.elements();
         let window = windows.next().ok_or("no window")?;
         if windows.next().is_some() {
@@ -362,42 +360,300 @@ impl State {
         if PopupManager::popups_for_surface(&root).next().is_some() {
             return Err("window has popups");
         }
-        // Every surface of the tree with its position, nearest first.
-        let mut tree: Vec<(WlSurface, Point<i32, Logical>)> = Vec::new();
-        let offset = |states: &smithay::wayland::compositor::SurfaceData, at: Point<i32, Logical>| {
-            if states.role == Some("subsurface") {
-                at + states.cached_state.get::<SubsurfaceCachedState>().current().location
-            } else {
-                at
-            }
-        };
-        with_surface_tree_downward(
-            &root,
-            Point::<i32, Logical>::from((0, 0)),
-            |_, states, at| TraversalAction::DoChildren(offset(states, *at)),
-            |surface, states, at| tree.push((surface.clone(), offset(states, *at))),
-            |_, _, _| true,
-        );
-        let mapped = |surface: &WlSurface| with_renderer_surface_state(surface, |s| s.buffer().is_some()).unwrap_or(false);
-        let mut mapped_tree = tree.into_iter().filter(|(surface, _)| mapped(surface));
-        let (top, at) = mapped_tree.next().ok_or("no buffer")?;
-        if at != (0, 0).into() {
-            return Err("a surface is above the output's surface");
+        pick_direct(drawn_surfaces(&root), (w as i32, h as i32).into())
+    }
+}
+
+/// A surface the renderer draws, with its position in its surface tree.
+struct Drawn {
+    surface: WlSurface,
+    at: Point<i32, Logical>,
+    /// Size on the output.
+    size: smithay::utils::Size<i32, Logical>,
+    /// A single-pixel buffer's (black, opaque).
+    single_pixel: Option<(bool, bool)>,
+}
+
+/// The surfaces of `root`'s tree that Smithay draws, nearest first, with
+/// the same rules as `render_elements_from_surface_tree`: a surface is drawn
+/// if its renderer state has a view (it has a buffer, as of its last applied
+/// commit, so a synchronized subsurface's pending buffer doesn't count until
+/// its parent commits), at its parent's position plus the view's offset. A
+/// surface without a view hides its whole subtree.
+fn drawn_surfaces(root: &WlSurface) -> Vec<Drawn> {
+    use smithay::backend::renderer::utils::{RendererSurfaceStateUserData, SurfaceView};
+    use smithay::wayland::compositor::{SurfaceData, TraversalAction, with_surface_tree_downward};
+    use smithay::wayland::single_pixel_buffer::get_single_pixel_buffer;
+    fn view(states: &SurfaceData) -> Option<SurfaceView> {
+        states.data_map.get::<RendererSurfaceStateUserData>()?.lock().unwrap().view()
+    }
+    let mut drawn = Vec::new();
+    with_surface_tree_downward(
+        root,
+        Point::<i32, Logical>::from((0, 0)),
+        |_, states, at| match view(states) {
+            Some(v) => TraversalAction::DoChildren(*at + v.offset),
+            None => TraversalAction::SkipChildren,
+        },
+        |surface, states, at| {
+            let Some(data) = states.data_map.get::<RendererSurfaceStateUserData>() else { return };
+            let data = data.lock().unwrap();
+            let (Some(v), Some(buffer)) = (data.view(), data.buffer()) else { return };
+            let single_pixel = get_single_pixel_buffer(buffer)
+                .ok()
+                .map(|px| (px.r == 0 && px.g == 0 && px.b == 0, px.a == u32::MAX));
+            drawn.push(Drawn { surface: surface.clone(), at: *at + v.offset, size: v.dst, single_pixel });
+        },
+        |_, _, _| true,
+    );
+    drawn
+}
+
+/// The surface that is the whole output, from `drawn_surfaces`: the nearest
+/// one, which must be at the origin. Also whether everything below it
+/// composes to opaque black (see `State::direct_surface`).
+fn pick_direct(drawn: Vec<Drawn>, output: smithay::utils::Size<i32, Logical>) -> Result<(WlSurface, bool), &'static str> {
+    let mut drawn = drawn.into_iter();
+    let top = drawn.next().ok_or("no buffer")?;
+    if top.at != (0, 0).into() {
+        return Err("a surface is above the output's surface");
+    }
+    // Below the top surface: (black, opaque and covering the output).
+    let below: Vec<Option<(bool, bool)>> = drawn
+        .map(|d| d.single_pixel.map(|(black, opaque)| (black, opaque && d.at == (0, 0).into() && d.size == output)))
+        .collect();
+    let black_beneath = below.iter().all(|b| b.is_some_and(|(black, _)| black))
+        && below.iter().any(|b| b.is_some_and(|(_, opaque_cover)| opaque_cover));
+    Ok((top.surface, black_beneath))
+}
+
+#[cfg(test)]
+mod tests {
+    //! Real Wayland clients build surface trees against Smithay; the direct
+    //! path's idea of what is drawn must match Smithay's renderer.
+    use super::*;
+    use smithay::backend::renderer::element::{Element, Id, Kind, surface::render_elements_from_surface_tree};
+    use smithay::backend::renderer::utils::on_commit_buffer_handler;
+    use smithay::reexports::wayland_server::{Client, Display, backend::ClientData, protocol::wl_buffer::WlBuffer};
+    use smithay::wayland::buffer::BufferHandler;
+    use smithay::wayland::compositor::{CompositorClientState, CompositorHandler, CompositorState};
+    use smithay::wayland::single_pixel_buffer::SinglePixelBufferState;
+    use std::sync::{Arc, mpsc};
+    use wayland_client::protocol::{wl_buffer, wl_compositor, wl_registry, wl_subcompositor, wl_subsurface, wl_surface};
+    use wayland_client::{Connection, Dispatch, QueueHandle, delegate_noop, globals::GlobalListContents};
+    use wayland_protocols::wp::single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1;
+
+    struct Server {
+        compositor: CompositorState,
+        _spb: SinglePixelBufferState,
+        /// In creation order.
+        surfaces: Vec<WlSurface>,
+    }
+
+    #[derive(Default)]
+    struct ClientState(CompositorClientState);
+    impl ClientData for ClientState {}
+
+    impl CompositorHandler for Server {
+        fn compositor_state(&mut self) -> &mut CompositorState {
+            &mut self.compositor
         }
-        // Below the top surface: (black, opaque and covering the output).
-        let below: Vec<Option<(bool, bool)>> = mapped_tree
-            .map(|(surface, at)| {
-                with_renderer_surface_state(&surface, |s| {
-                    let px = get_single_pixel_buffer(s.buffer()?).ok()?;
-                    let black = px.r == 0 && px.g == 0 && px.b == 0;
-                    let covers = at == (0, 0).into() && s.view().is_some_and(|v| v.dst == (w as i32, h as i32).into());
-                    Some((black, px.a == u32::MAX && covers))
-                })
-                .flatten()
-            })
-            .collect();
-        let black_beneath = below.iter().all(|b| b.is_some_and(|(black, _)| black))
-            && below.iter().any(|b| b.is_some_and(|(_, opaque_cover)| opaque_cover));
-        Ok((top, black_beneath))
+        fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
+            &client.get_data::<ClientState>().unwrap().0
+        }
+        fn new_surface(&mut self, surface: &WlSurface) {
+            self.surfaces.push(surface.clone());
+        }
+        fn commit(&mut self, surface: &WlSurface) {
+            on_commit_buffer_handler::<Self>(surface);
+        }
+    }
+    impl BufferHandler for Server {
+        fn buffer_destroyed(&mut self, _: &WlBuffer) {}
+    }
+    smithay::delegate_compositor!(Server);
+    smithay::delegate_single_pixel_buffer!(Server);
+
+    struct C;
+    impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for C {
+        fn event(_: &mut C, _: &wl_registry::WlRegistry, _: wl_registry::Event, _: &GlobalListContents, _: &Connection, _: &QueueHandle<C>) {}
+    }
+    delegate_noop!(C: wl_compositor::WlCompositor);
+    delegate_noop!(C: wl_subcompositor::WlSubcompositor);
+    delegate_noop!(C: wl_subsurface::WlSubsurface);
+    delegate_noop!(C: WpSinglePixelBufferManagerV1);
+    delegate_noop!(C: ignore wl_surface::WlSurface);
+    delegate_noop!(C: ignore wl_buffer::WlBuffer);
+
+    struct Ctx {
+        qh: QueueHandle<C>,
+        compositor: wl_compositor::WlCompositor,
+        subcompositor: wl_subcompositor::WlSubcompositor,
+        spb: WpSinglePixelBufferManagerV1,
+    }
+
+    const MAX: u32 = u32::MAX;
+    const BLACK: [u32; 4] = [0, 0, 0, MAX];
+    const RED: [u32; 4] = [MAX, 0, 0, MAX];
+
+    impl Ctx {
+        fn surface(&self) -> wl_surface::WlSurface {
+            self.compositor.create_surface(&self.qh, ())
+        }
+        fn sub(&self, parent: &wl_surface::WlSurface) -> wl_surface::WlSurface {
+            let s = self.surface();
+            self.subcompositor.get_subsurface(&s, parent, &self.qh, ());
+            s
+        }
+        /// Attach a single-pixel buffer of `rgba` (premultiplied) and commit.
+        fn fill(&self, s: &wl_surface::WlSurface, [r, g, b, a]: [u32; 4]) {
+            s.attach(Some(&self.spb.create_u32_rgba_buffer(r, g, b, a, &self.qh, ())), 0, 0);
+            s.commit();
+        }
+    }
+
+    /// Run `build` in a real client, then `check` the server's surfaces (in
+    /// creation order) while the client is still connected.
+    fn with_tree(build: impl FnOnce(&Ctx) + Send + 'static, check: impl FnOnce(&[WlSurface])) {
+        let mut display: Display<Server> = Display::new().unwrap();
+        let dh = display.handle();
+        let mut server = Server {
+            compositor: CompositorState::new::<Server>(&dh),
+            _spb: SinglePixelBufferState::new::<Server>(&dh),
+            surfaces: Vec::new(),
+        };
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        display.handle().insert_client(ours, Arc::new(ClientState::default())).unwrap();
+        let (done_tx, done_rx) = mpsc::channel();
+        let (exit_tx, exit_rx) = mpsc::channel::<()>();
+        let client = std::thread::spawn(move || {
+            let conn = Connection::from_socket(theirs).unwrap();
+            let (globals, mut queue) = wayland_client::globals::registry_queue_init::<C>(&conn).unwrap();
+            let qh = queue.handle();
+            let ctx = Ctx {
+                compositor: globals.bind(&qh, 1..=5, ()).unwrap(),
+                subcompositor: globals.bind(&qh, 1..=1, ()).unwrap(),
+                spb: globals.bind(&qh, 1..=1, ()).unwrap(),
+                qh,
+            };
+            build(&ctx);
+            queue.roundtrip(&mut C).unwrap();
+            done_tx.send(()).unwrap();
+            let _ = exit_rx.recv();
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while done_rx.try_recv().is_err() {
+            assert!(std::time::Instant::now() < deadline, "client timed out");
+            display.dispatch_clients(&mut server).unwrap();
+            display.flush_clients().unwrap();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        check(&server.surfaces);
+        exit_tx.send(()).unwrap();
+        client.join().unwrap();
+    }
+
+    /// `drawn_surfaces` of `root`, checked against what Smithay's renderer
+    /// draws (same surfaces, order and positions).
+    fn drawn(root: &WlSurface) -> Vec<Drawn> {
+        let mut renderer = smithay::backend::renderer::pixman::PixmanRenderer::new().unwrap();
+        let smithay: Vec<WaylandSurfaceRenderElement<smithay::backend::renderer::pixman::PixmanRenderer>> =
+            render_elements_from_surface_tree(&mut renderer, root, (0, 0), 1.0, 1.0, Kind::Unspecified);
+        let ours = drawn_surfaces(root);
+        let ids = |d: &[Drawn]| d.iter().map(|d| (Id::from_wayland_resource(&d.surface), d.at.x, d.at.y)).collect::<Vec<_>>();
+        let theirs: Vec<_> =
+            smithay.iter().map(|e| (e.id().clone(), e.geometry(1.0.into()).loc.x, e.geometry(1.0.into()).loc.y)).collect();
+        assert_eq!(ids(&ours), theirs);
+        ours
+    }
+
+    fn pick(root: &WlSurface) -> (WlSurface, bool) {
+        pick_direct(drawn(root), (1, 1).into()).unwrap()
+    }
+
+    #[test]
+    fn bufferless_parent_hides_its_subtree() {
+        // root (black) > hidden (no buffer) > grandchild (red, at the origin)
+        with_tree(
+            |c| {
+                let root = c.surface();
+                let hidden = c.sub(&root);
+                let grandchild = c.sub(&hidden);
+                c.fill(&grandchild, RED);
+                hidden.commit();
+                c.fill(&root, BLACK);
+            },
+            |s| {
+                let (root, grandchild) = (&s[0], &s[2]);
+                assert!(with_renderer_surface_state_buffer(grandchild), "the grandchild has a buffer");
+                assert_eq!(drawn(root).len(), 1);
+                assert_eq!(pick(root), (root.clone(), false));
+            },
+        );
+    }
+
+    #[test]
+    fn hidden_black_backdrop_does_not_count() {
+        // root (translucent black) > [hidden (no buffer) > backdrop (opaque
+        // black)], top (red): only the translucent root is below the top.
+        with_tree(
+            |c| {
+                let root = c.surface();
+                let hidden = c.sub(&root);
+                let backdrop = c.sub(&hidden);
+                let top = c.sub(&root);
+                c.fill(&backdrop, BLACK);
+                hidden.commit();
+                c.fill(&top, RED);
+                c.fill(&root, [0, 0, 0, MAX / 2]);
+            },
+            |s| {
+                let (root, top) = (&s[0], &s[3]);
+                assert_eq!(drawn(root).len(), 2);
+                assert_eq!(pick(root), (top.clone(), false));
+            },
+        );
+    }
+
+    #[test]
+    fn visible_tree_and_backdrop() {
+        // root (opaque black) > parent (opaque black) > child (red)
+        with_tree(
+            |c| {
+                let root = c.surface();
+                let parent = c.sub(&root);
+                let child = c.sub(&parent);
+                c.fill(&child, RED);
+                c.fill(&parent, BLACK);
+                c.fill(&root, BLACK);
+            },
+            |s| {
+                let (root, child) = (&s[0], &s[2]);
+                assert_eq!(drawn(root).len(), 3);
+                assert_eq!(pick(root), (child.clone(), true));
+            },
+        );
+    }
+
+    #[test]
+    fn pending_synchronized_buffer_is_not_drawn() {
+        // A synchronized subsurface's buffer shows once its parent commits.
+        with_tree(
+            |c| {
+                let root = c.surface();
+                c.fill(&root, BLACK);
+                let sub = c.sub(&root);
+                c.fill(&sub, RED);
+            },
+            |s| {
+                let root = &s[0];
+                assert_eq!(drawn(root).len(), 1);
+                assert_eq!(pick(root), (root.clone(), false));
+            },
+        );
+    }
+
+    fn with_renderer_surface_state_buffer(s: &WlSurface) -> bool {
+        smithay::backend::renderer::utils::with_renderer_surface_state(s, |s| s.buffer().is_some()).unwrap_or(false)
     }
 }
