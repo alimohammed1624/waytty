@@ -256,7 +256,9 @@ main() {
         say "No supported package manager found, so no desktop was installed; install $(desktop_programs "$desktop") yourself."
         desktop=none
     elif ! root_ok "install $pkgs with $pm" "skip the desktop"; then
-        say "No root or sudo, so no desktop was installed; ask an admin to install: $pkgs"
+        alt=""
+        [ -n "${WAYTTY_DESKTOP:-}" ] || [ "$desktop" != labwc ] || alt=" (or, where labwc isn't packaged: weston)"
+        say "No root or sudo, so no desktop was installed; ask an admin to install: $pkgs$alt"
         desktop=none
     else
         # Some distros (Ubuntu 22.04, Debian 12) don't package labwc. Unless
