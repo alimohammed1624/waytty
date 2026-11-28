@@ -43,7 +43,14 @@ enum GraphicsMode {
 /// protocol. Spawns COMMAND with WAYLAND_DISPLAY pointing at it and exits when
 /// COMMAND exits. Press Ctrl+Alt+Shift+Q to quit.
 #[derive(ClapParser, Debug)]
-#[command(name = "waytty", version, about, long_about = None, trailing_var_arg = true)]
+#[command(
+    name = "waytty",
+    version,
+    about,
+    long_about = None,
+    trailing_var_arg = true,
+    after_help = "Press Ctrl+Alt+Shift+Q to quit. Example: waytty -- labwc"
+)]
 struct Cli {
     /// Graphics protocol selection.
     #[arg(long, value_enum, default_value_t = GraphicsMode::Auto)]
@@ -123,7 +130,7 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
         .with_writer(std::sync::Mutex::new(log_file))
         .init();
 
-    let tty = tty::Tty::open().context("waytty needs a controlling terminal (/dev/tty)")?;
+    let tty = tty::Tty::open().context("a controlling terminal (/dev/tty) is required")?;
     if unsafe { libc::isatty(tty.input.as_raw_fd()) } != 1 {
         bail!("/dev/tty is not a terminal");
     }

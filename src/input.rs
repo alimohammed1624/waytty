@@ -191,8 +191,17 @@ impl State {
                     utime: self.start_time.elapsed().as_micros() as u64,
                 },
             );
+            let prev_focus = pointer.current_focus();
             let serial = SERIAL_COUNTER.next_serial();
-            pointer.motion(self, under, &MotionEvent { location: pos, serial, time });
+            pointer.motion(self, under.clone(), &MotionEvent { location: pos, serial, time });
+            // Entering a surface only sends wl_pointer.enter; nested wlroots
+            // doesn't move its cursor on enter, so follow up with a motion.
+            let new_focus = under.as_ref().map(|(s, _)| s.clone());
+            if new_focus.is_some() && new_focus != prev_focus {
+                pointer.frame(self);
+                let serial = SERIAL_COUNTER.next_serial();
+                pointer.motion(self, under, &MotionEvent { location: pos, serial, time });
+            }
             // Motion gets its own frame so clients update hover state
             // (e.g. menu item selection) before seeing a button event.
             if !matches!(action, MouseAction::Motion) {
