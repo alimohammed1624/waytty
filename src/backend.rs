@@ -189,7 +189,10 @@ impl TermBackend {
             if let Some(at) = self.written_at {
                 min((at + ACK_TIMEOUT).saturating_duration_since(Instant::now()));
             }
-        } else if self.needs_redraw || self.frame_callbacks_due {
+        } else if self.frame_callbacks_due {
+            min(Duration::ZERO);
+        } else if self.needs_redraw && self.writer.pending() == 0 {
+            // (While the writer is busy, its writable source wakes us.)
             min((self.last_frame + self.frame_interval()).saturating_duration_since(Instant::now()));
         }
         t

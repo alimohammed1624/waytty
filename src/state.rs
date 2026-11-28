@@ -74,6 +74,8 @@ pub struct State {
     pub child_pid: Option<i32>,
     pub exit_code: Option<i32>,
     pub quit_requested: bool,
+    /// Map keys by physical position (guest keymap matches the local one).
+    pub prefer_base_layout: bool,
 }
 
 pub struct Options {
@@ -180,6 +182,7 @@ impl State {
             child_pid: None,
             exit_code: None,
             quit_requested: false,
+            prefer_base_layout: opts.xkb_layout != "us",
         })
     }
 

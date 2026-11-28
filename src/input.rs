@@ -99,7 +99,7 @@ impl State {
     }
 
     fn handle_key(&mut self, code: u32, base: Option<u32>, m: u8, kind: KeyKind, legacy: bool) {
-        let Some(mapped) = keymap::map_key(code, base) else {
+        let Some(mapped) = keymap::map_key(code, base, self.prefer_base_layout) else {
             tracing::debug!(code, ?base, "unmapped key");
             return;
         };
@@ -126,6 +126,15 @@ impl State {
             return;
         }
 
+        if mapped.shift && m & mods::SHIFT == 0 {
+            // A shifted character reported without Shift held (e.g. from a
+            // virtual keyboard with a custom keymap): type it as a tap with
+            // Shift around it; the matching release is then a no-op.
+            if kind != KeyKind::Release {
+                self.handle_key(code, base, m, kind, true);
+            }
+            return;
+        }
         if !keys::is_modifier(code) && kind != KeyKind::Release {
             self.sync_modifiers(m);
         }
@@ -167,18 +176,28 @@ impl State {
         let last = pointer.current_location();
         if pos != last || matches!(action, MouseAction::Motion) {
             let under = self.surface_under(pos);
-            let serial = SERIAL_COUNTER.next_serial();
-            pointer.motion(self, under.clone(), &MotionEvent { location: pos, serial, time });
+            tracing::trace!(?pos, under = ?under.as_ref().map(|(_, l)| *l), "pointer motion");
+            // Relative motion first, then the absolute position: nested
+            // wlroots applies relative deltas to its cursor, and the
+            // absolute event that follows snaps it to the exact spot.
+            // (The reverse order makes the nested cursor overshoot.)
             let delta = pos - last;
             pointer.relative_motion(
                 self,
-                under,
+                under.clone(),
                 &RelativeMotionEvent {
                     delta,
                     delta_unaccel: delta,
                     utime: self.start_time.elapsed().as_micros() as u64,
                 },
             );
+            let serial = SERIAL_COUNTER.next_serial();
+            pointer.motion(self, under, &MotionEvent { location: pos, serial, time });
+            // Motion gets its own frame so clients update hover state
+            // (e.g. menu item selection) before seeing a button event.
+            if !matches!(action, MouseAction::Motion) {
+                pointer.frame(self);
+            }
         }
 
         match action {

@@ -170,13 +170,19 @@ fn map_functional(c: u32) -> Option<Mapped> {
 
 /// Map a key as reported by the terminal.
 ///
-/// Uses the reported key itself first, so the guest's US keymap produces the
-/// character the user typed (this keeps e.g. Dvorak users' letters intact).
-/// Falls back to `base` (the key's position in the US PC-101 layout, reported
-/// by kitty with the "alternate keys" flag) for keys the US layout can't
-/// produce, such as letters of non-Latin layouts.
-pub fn map_key(code: u32, base: Option<u32>) -> Option<Mapped> {
-    for c in [Some(code), base].into_iter().flatten() {
+/// With the default US keymap on the compositor side, the reported key is
+/// used first, so the guest produces the character the user typed (this
+/// keeps e.g. Dvorak users' letters intact), falling back to `base` (the
+/// key's position in the US PC-101 layout, reported by kitty with the
+/// "alternate keys" flag) for keys the US layout can't produce, such as
+/// letters of non-Latin layouts.
+///
+/// With `prefer_base` (the user configured the guest keymap to match their
+/// local layout) the physical position wins, so the guest keymap does the
+/// translation exactly like it would with a real keyboard.
+pub fn map_key(code: u32, base: Option<u32>, prefer_base: bool) -> Option<Mapped> {
+    let order = if prefer_base { [base, Some(code)] } else { [Some(code), base] };
+    for c in order.into_iter().flatten() {
         let r = if c >= k::ESCAPE { map_functional(c) } else { map_char(c) };
         if r.is_some() {
             return r;
@@ -191,34 +197,36 @@ mod tests {
 
     #[test]
     fn letters_digits_symbols() {
-        assert_eq!(map_key('a' as u32, None), m(30));
-        assert_eq!(map_key('q' as u32, None), m(16));
-        assert_eq!(map_key('z' as u32, None), m(44));
-        assert_eq!(map_key('1' as u32, None), m(2));
-        assert_eq!(map_key('0' as u32, None), m(11));
-        assert_eq!(map_key('/' as u32, None), m(53));
-        assert_eq!(map_key('?' as u32, None), s(53));
-        assert_eq!(map_key('A' as u32, None), s(30));
+        assert_eq!(map_key('a' as u32, None, false), m(30));
+        assert_eq!(map_key('q' as u32, None, false), m(16));
+        assert_eq!(map_key('z' as u32, None, false), m(44));
+        assert_eq!(map_key('1' as u32, None, false), m(2));
+        assert_eq!(map_key('0' as u32, None, false), m(11));
+        assert_eq!(map_key('/' as u32, None, false), m(53));
+        assert_eq!(map_key('?' as u32, None, false), s(53));
+        assert_eq!(map_key('A' as u32, None, false), s(30));
     }
 
     #[test]
     fn base_layout_key_is_fallback() {
         // Cyrillic 'ф' on the physical 'a' key.
-        assert_eq!(map_key(0x444, Some('a' as u32)), m(30));
-        assert_eq!(map_key(0x444, None), None);
+        assert_eq!(map_key(0x444, Some('a' as u32), false), m(30));
+        assert_eq!(map_key(0x444, None, false), None);
         // Dvorak: 'o' typed on the physical 's' key stays 'o'.
-        assert_eq!(map_key('o' as u32, Some('s' as u32)), m(24));
+        assert_eq!(map_key('o' as u32, Some('s' as u32), false), m(24));
+        // Matching local/guest layouts: physical position wins.
+        assert_eq!(map_key('o' as u32, Some('s' as u32), true), m(31));
     }
 
     #[test]
     fn functional() {
-        assert_eq!(map_key(k::ENTER, None), m(28));
-        assert_eq!(map_key(k::F1, None), m(59));
-        assert_eq!(map_key(k::F1 + 9, None), m(68));
-        assert_eq!(map_key(k::F1 + 11, None), m(88));
-        assert_eq!(map_key(k::F1 + 12, None), m(183));
-        assert_eq!(map_key(k::LEFT_SUPER, None), m(125));
-        assert_eq!(map_key(k::KP_0 + 5, None), m(76));
-        assert_eq!(map_key(k::UP, None), m(103));
+        assert_eq!(map_key(k::ENTER, None, false), m(28));
+        assert_eq!(map_key(k::F1, None, false), m(59));
+        assert_eq!(map_key(k::F1 + 9, None, false), m(68));
+        assert_eq!(map_key(k::F1 + 11, None, false), m(88));
+        assert_eq!(map_key(k::F1 + 12, None, false), m(183));
+        assert_eq!(map_key(k::LEFT_SUPER, None, false), m(125));
+        assert_eq!(map_key(k::KP_0 + 5, None, false), m(76));
+        assert_eq!(map_key(k::UP, None, false), m(103));
     }
 }
