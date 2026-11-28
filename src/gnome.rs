@@ -20,7 +20,6 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io::Read;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -65,9 +64,6 @@ const RESIZE_DELAY: Duration = Duration::from_millis(250);
 const TILE: u32 = 32;
 /// File descriptor through which the child reports its D-Bus address.
 const ADDR_FD: RawFd = 3;
-/// Logind rejects this session id, so GNOME Shell attaches to no logind
-/// session (see `prepare`).
-const NO_SESSION_ID: &str = "waytty-no-session";
 
 /// Runs inside the private `dbus-run-session`: PipeWire, WirePlumber, then
 /// GNOME Shell. PipeWire and WirePlumber always get waytty's own config and
@@ -188,15 +184,11 @@ const WIREPLUMBER_CONF: &str = "wireplumber.profiles = {
 /// screen state (SetLockedHint), take sleep inhibitors and follow Lock /
 /// Unlock requests. With XDG_SESSION_ID unset it asks logind for the
 /// caller's session, which is the user's real session (or their SSH
-/// session). We set XDG_SESSION_ID to an id logind rejects, so the nested
-/// shell has no logind session at all and can't change the real one.
+/// session). `session::launch` sets XDG_SESSION_ID to an id logind rejects
+/// (`session::NO_SESSION_ID`), so the nested shell has no logind session at
+/// all and can't change the real one.
 pub fn prepare(launch: &mut Launch, opts: &Options) -> anyhow::Result<PathBuf> {
-    let base = std::env::var_os("XDG_RUNTIME_DIR").context("XDG_RUNTIME_DIR is not set")?;
-    let rt = PathBuf::from(base).join(format!("waytty-gnome-{}", std::process::id()));
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&rt)
-        .with_context(|| format!("creating {}", rt.display()))?;
+    let rt = session::child_runtime_dir("waytty-gnome")?;
     match configure(launch, opts, &rt) {
         Ok(()) => Ok(rt),
         Err(e) => {
@@ -239,7 +231,6 @@ fn configure(launch: &mut Launch, opts: &Options, rt: &Path) -> anyhow::Result<(
         ("XDG_RUNTIME_DIR", rt.as_os_str()),
         ("WAYTTY_PW_HOME", pw_home.as_os_str()),
         ("DCONF_PROFILE", profile.as_os_str()),
-        ("XDG_SESSION_ID", NO_SESSION_ID.as_ref()),
         ("XDG_SESSION_TYPE", "wayland".as_ref()),
         ("XDG_SESSION_CLASS", "user".as_ref()),
         ("XDG_CURRENT_DESKTOP", "GNOME".as_ref()),
@@ -250,33 +241,6 @@ fn configure(launch: &mut Launch, opts: &Options, rt: &Path) -> anyhow::Result<(
     }
     tracing::info!(isolate = opts.isolate, "GNOME runtime dir {}", rt.display());
     Ok(())
-}
-
-/// Remove the runtime dir, first unmounting FUSE filesystems that portal and
-/// gvfs daemons may have left there.
-pub fn remove_runtime_dir(dir: &Path) {
-    if let Ok(mounts) = std::fs::read_to_string("/proc/self/mountinfo") {
-        for line in mounts.lines() {
-            let Some(mp) = line.split(' ').nth(4) else { continue };
-            let mp = mp.replace("\\040", " ");
-            if Path::new(&mp).starts_with(dir) {
-                for prog in ["fusermount3", "fusermount"] {
-                    let ok = Command::new(prog)
-                        .args(["-u", "-z", &mp])
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .status()
-                        .is_ok_and(|s| s.success());
-                    if ok {
-                        break;
-                    }
-                }
-            }
-        }
-    }
-    if let Err(e) = std::fs::remove_dir_all(dir) {
-        tracing::warn!("removing {}: {e}", dir.display());
-    }
 }
 
 // --- D-Bus -------------------------------------------------------------------

@@ -141,7 +141,10 @@ waytty                   # or: waytty --desktop sway, waytty -- labwc
 
 With no arguments waytty runs your own desktop (see
 [below](#which-desktop-plain-waytty-runs)). waytty spawns the command with `WAYLAND_DISPLAY` pointing at itself and exits
-when the command exits. The command can be any Wayland client: `waytty -- foot`
+when the command exits. Every session is [isolated](#isolation) from your
+real one by default: it gets its own config, data, state and cache dirs, so
+a nested desktop can't rewrite your real settings or start your autostart
+apps. The command can be any Wayland client: `waytty -- foot`
 gives you one fullscreen foot window and no desktop.
 
 For wlroots compositors, waytty sets `WLR_BACKENDS=wayland`,
@@ -180,13 +183,13 @@ installed (the log says which one it picked and why):
 | `labwc` | `labwc` | Stacking wlroots compositor. Right-click the desktop for its menu. |
 | `sway` | `sway` | Tiling wlroots compositor. |
 | `kde` | `dbus-run-session -- startplasma-wayland` | KDE Plasma 6 (tested with 6.7 and 6.8). KWin 6.8+ needs a GPU render node; see below. |
-| `gnome` | `dbus-run-session` with `pipewire`, `wireplumber` and `gnome-shell --headless` | GNOME Shell, viewed through its remote-desktop API rather than nested. Isolated unless `--no-isolate`. See [GNOME](#gnome). |
+| `gnome` | `dbus-run-session` with `pipewire`, `wireplumber` and `gnome-shell --headless` | GNOME Shell, viewed through its remote-desktop API rather than nested. See [GNOME](#gnome). |
 | `weston` | `weston --use-pixman` | Weston's desktop shell; its panel has a terminal launcher. The installer's fallback where labwc isn't packaged. |
 
-labwc, sway and Weston use your own config if you have one
-(`~/.config/labwc/`, `~/.config/sway/config` or `~/.sway/config`,
-`~/.config/weston.ini`; with `--isolate`, the isolated config dir). If you
-don't, waytty writes a default config to
+labwc, sway and Weston use a config in the isolated config dir if you put
+one there (e.g. `~/.local/state/waytty/isolate/sway/config/sway/config`; with
+`--no-isolate`, your own `~/.config/labwc/`, `~/.config/sway/config` or
+`~/.sway/config`, `~/.config/weston.ini`). Otherwise waytty writes a default config to
 `~/.local/state/waytty/default-config/<name>/` and starts the WM with it, so
 you never get a bare black screen: a coloured background (labwc uses
 `swaybg` for it, if installed), a terminal on startup (foot, else
@@ -198,10 +201,12 @@ For `kde`, Plasma normally hands the session to the systemd user manager,
 which over SSH is usually missing or shared with the machine's own session
 (whose `plasma-workspace.target` is already running if you're logged in
 locally). waytty starts it with `[General][$i] systemdBoot=false` instead, so
-every Plasma process is waytty's descendant, with or without `--isolate`. The
+every Plasma process is waytty's descendant, isolated or not. The
 setting comes from a private `startkderc` in `~/.local/state/waytty/kde-xdg/`,
 placed in front of `XDG_CONFIG_DIRS`, so your own `~/.config` is not changed;
 `[$i]` locks it so a `systemdBoot` in your own `startkderc` can't override it.
+The same directory holds a `baloofilerc` default that turns file indexing
+off, so Baloo doesn't index your whole home again for the nested session.
 KWin needs three globals from its host, which waytty provides:
 `wp_single_pixel_buffer_manager_v1`, keyboard shortcuts inhibit (always
 granted) and `xdg_toplevel_icon`.
@@ -209,11 +214,13 @@ granted) and `xdg_toplevel_icon`.
 KWin 6.8 removed its software (QPainter) renderer. Nested, it now composites
 only with OpenGL, and only if the host offers `linux-dmabuf` naming a GPU
 render node; otherwise it quits ("The used windowing system requires
-compositing") and the screen stays black. So for `kde` waytty offers
-`linux-dmabuf` with linear buffers on the first `/dev/dri/renderD*` node you
-can open, and reads KWin's frames with the CPU. KWin 6.7 and older don't need
-this. Without a usable render node (a VM without a GPU, say), KWin 6.8+ can't
-run nested; the log says so.
+compositing") and the screen stays black. So for `kde` with KWin 6.8+, waytty
+offers `linux-dmabuf` with linear buffers on the first `/dev/dri/renderD*`
+node you can open, and reads KWin's frames with the CPU. KWin 6.7 and older
+keep their software renderer and aren't offered dmabuf (offered it, KWin 6.7
+switches to OpenGL, which came out black on a virtio-gpu VM). Without a
+usable render node (a VM without a GPU, say), KWin 6.8+ can't run nested;
+the log says so.
 
 Plasma is heavy for this transport: KWin repaints the whole output on most
 updates, so expect 0.5–1 MB per frame on a 1264×680 output.
@@ -253,18 +260,16 @@ GNOME takes a few seconds to start; waytty shows "starting GNOME..." until
 the first frame. The GNOME cursor is not drawn into the frames: your
 terminal's own mouse pointer is the cursor, so it moves without a round trip.
 
-**Protecting your real session.** GNOME runs isolated by default, with
-`--isolate`'s private XDG directories, because a second GNOME Shell on your
-real config shares dconf, GNOME Online Accounts, Evolution, Tracker and
-keyring data with your desktop.
+**Protecting your real session.** Like every session, GNOME runs
+[isolated](#isolation) by default, because a second GNOME Shell on your real
+config shares dconf, GNOME Online Accounts, Evolution, Tracker and keyring
+data with your desktop.
 
 `--no-isolate` opts out: the nested GNOME then uses your real XDG dirs, so
 you get your own extensions, wallpaper, keymap and settings, and anything
 the nested session changes (settings, the Alt+F2 history, recent files, file
 metadata) lands in your real profile, written concurrently with your own
 session if one is running. The protections below still apply in both modes.
-(For the other desktops nothing changes: they are isolated only with
-`--isolate`, and `--isolate` and `--no-isolate` can't be combined.)
 
 * A private dconf profile (`~/.local/state/waytty/gnome-dconf/`) puts a
   compiled waytty database below the user database (the isolated one, or
@@ -278,9 +283,9 @@ session if one is running. The protections below still apply in both modes.
   under the systemd user manager) gets the user's *graphical* session. The
   nested shell would then set that session's `LockedHint`, take its sleep
   inhibitor and follow its Lock/Unlock signals. waytty sets
-  `XDG_SESSION_ID` to an id logind rejects, so the nested shell has no
-  logind session at all (it logs one "Could not get proxy for session"
-  error and carries on).
+  `XDG_SESSION_ID` to an id logind rejects (for every desktop, isolated or
+  not), so the nested shell has no logind session at all (it logs one
+  "Could not get proxy for session" error and carries on).
 * Power off, restart and suspend in the nested shell go through
   gnome-session, which isn't running, so they are unavailable. PipeWire and
   WirePlumber always run with waytty's own config and state dirs
@@ -302,14 +307,48 @@ and removes the dir.
 
 ### Isolation
 
-`--isolate` gives the nested session its own `XDG_CONFIG_HOME`,
-`XDG_DATA_HOME`, `XDG_STATE_HOME` and `XDG_CACHE_HOME` under
-`~/.local/state/waytty/isolate/<name>/` (`<name>` is the preset, or the
-command's name). It is opt-in, except for `--desktop gnome`, which uses it
-unless you pass `--no-isolate` (see [GNOME](#gnome)). Use it to try a desktop without letting it
-rewrite your real configuration, Plasma in particular. The directories persist
-between runs, so settings made inside the isolated desktop are kept. Put a
-config there to customise it, e.g. `isolate/sway/config/sway/config`.
+Every session is isolated by default: plain `waytty`, any `--desktop` and
+`waytty -- <command>`. A nested desktop on your real config rewrites it (a
+nested Plasma once damaged a live Plasma session on another machine that
+way), starts your autostart apps and shares app data with your own session.
+Isolated, the nested session gets:
+
+* Its own `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME` and
+  `XDG_CACHE_HOME` under `~/.local/state/waytty/isolate/<name>/` (`<name>`
+  is the preset, or the command's name). They persist between runs, so
+  settings made inside the nested desktop are kept. Put a config there to
+  customise it, e.g. `isolate/sway/config/sway/config`. Nothing nested writes
+  to your real `~/.config`, `~/.local/share`, `~/.local/state` or `~/.cache`,
+  and your own autostart entries (`~/.config/autostart`, Plasma's env
+  scripts, your WM's autostart) don't run. System-wide ones in
+  `/etc/xdg/autostart` still do.
+* Its own D-Bus session bus (`dbus-run-session`), so D-Bus-activated
+  services (dconf, portals, gvfs, keyring, terminals' servers) run inside
+  the isolated session, never in your real one.
+* Its own runtime dir, `$XDG_RUNTIME_DIR/waytty-session-<pid>/` (removed on
+  exit), so it can't reach your real session's bus, PipeWire and PulseAudio
+  sockets, keyring or systemd user manager. Nested sessions have no sound.
+* No logind session (see [GNOME](#gnome)), so it can't lock your real
+  session, set its idle state or take its sleep inhibitors.
+* Mesa's shader cache turned off: programs with file capabilities, such as
+  `kwin_wayland` (`cap_sys_nice`), ignore `XDG_CACHE_HOME` and would
+  otherwise write it to your real `~/.cache`.
+
+Not isolated:
+
+* **The rest of your home directory.** Apps run as you, with your real
+  `$HOME`: they can read and write your files, and your shell writes its
+  history (`~/.zsh_history`, `~/.bash_history`) and uses `~/.ssh` and
+  `~/.gnupg` as usual.
+* **The system bus and the machine.** NetworkManager, UPower, udisks and
+  polkit are the machine's own. **Plasma's Sleep, Restart and Shut Down act
+  on the real machine.**
+
+`--no-isolate` is the opt-out. It shares your real XDG dirs, session bus and
+runtime dir with the nested session, and waytty prints a warning before
+starting it. Use it only if you want the nested desktop to use, and change,
+your real settings. `--isolate` is still accepted and does nothing (it is
+the default).
 
 ### Stopping
 
@@ -338,8 +377,8 @@ are handled by kitty first and never reach waytty.
 | `--zlib-level N` | `1` | zlib level for pixel data (0–9) |
 | `--xkb-layout`, `--xkb-variant`, `--xkb-options` | `us` | Keymap presented to clients, or GNOME's input source (see Caveats) |
 | `--desktop labwc\|sway\|kde\|gnome\|weston` | see [Install](#install) | Run a desktop preset instead of a command (see Desktops) |
-| `--isolate` | off (on for GNOME) | Private XDG config/data/state/cache dirs for the session |
-| `--no-isolate` | off | Run `--desktop gnome` with your real XDG dirs (see [GNOME](#gnome)) |
+| `--isolate` | on | Accepted for compatibility; isolation is the default (see [Isolation](#isolation)) |
+| `--no-isolate` | off | Share your real XDG config/data/state/cache dirs, session bus and runtime dir with the nested session; prints a warning |
 | `--log FILE` | `$XDG_RUNTIME_DIR/waytty-<pid>.log` | Log for waytty, its stderr and the child's output; created with mode 0600 and never through a symlink |
 | `--probe-timeout MS` | `3000` | How long to wait for the terminal's answers at startup |
 | `--no-wlr-env` | off | Don't set the `WLR_*` defaults for the child |
@@ -560,6 +599,18 @@ real profile's dock and wallpaper. `lock-enabled` read `false` and was not
 writable inside it. A `dconf dump /` of the real profile before and after
 that run differed only by the Alt+F2 command typed in the test
 (`org.gnome.shell command-history`).
+
+Isolation by default (0.1.3) was checked on the same kind of private
+stack, but with the real home directory: plain `waytty` (which picked
+GNOME), `--desktop kde` (Plasma 6.7.5) and `--desktop labwc`, each with a
+terminal opened, typed into and Ctrl+Alt+Shift+Q. Before and after each run,
+`find ~/.config ~/.local/share ~/.local/state ~/.cache -newer <stamp>` listed
+nothing from the nested session (only the real desktop's own activity), and
+`strace -f` over the whole session tree showed no file created or written in
+those dirs. The first Plasma run did write to the real `~/.cache`: KWin's Mesa
+shader cache, which is why waytty now turns that cache off. gnome-shell's and
+kwin_wayland's `/proc/<pid>/environ` showed the private dirs. A
+`--no-isolate` labwc run used the real dirs and printed the warning.
 
 Unit tests cover the encoder and chunker, the GNOME tile diff and dconf
 keyfile, the terminal input parser (including the legacy-mode ESC handling),

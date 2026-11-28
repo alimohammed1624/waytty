@@ -48,7 +48,8 @@ enum GraphicsMode {
 /// protocol. Spawns COMMAND (or the --desktop preset) with WAYLAND_DISPLAY
 /// pointing at it and exits when it exits. With neither, runs your own
 /// desktop (see --desktop); `--desktop gnome` instead runs
-/// GNOME Shell headless and shows it through its remote-desktop API. Press
+/// GNOME Shell headless and shows it through its remote-desktop API. The
+/// session is isolated from your real one unless --no-isolate. Press
 /// Ctrl+Alt+Shift+Q to quit.
 #[derive(ClapParser, Debug)]
 #[command(
@@ -57,7 +58,13 @@ enum GraphicsMode {
     about,
     long_about = None,
     trailing_var_arg = true,
-    after_help = "Press Ctrl+Alt+Shift+Q to quit. Examples: waytty, waytty --desktop kde, waytty -- labwc"
+    after_help = "Isolation (the default): every session, desktop or COMMAND, gets private XDG \
+config/data/state/cache dirs in ~/.local/state/waytty/isolate/<name>/ (kept between runs), \
+its own D-Bus session bus and runtime dir, and no logind session. Your ~/.config, \
+~/.local/share, ~/.local/state and ~/.cache, your autostart apps and your settings are \
+not used. Not isolated: other files in your home directory (apps can read and write them), \
+the system bus, and the machine itself (Plasma's Shut Down powers it off).\n\n\
+Press Ctrl+Alt+Shift+Q to quit. Examples: waytty, waytty --desktop kde, waytty -- labwc"
 )]
 struct Cli {
     /// Run a desktop preset instead of COMMAND [default: `desktop=NAME` in
@@ -66,16 +73,15 @@ struct Cli {
     #[arg(long, value_enum, conflicts_with = "command")]
     desktop: Option<Desktop>,
 
-    /// Give the nested session private XDG config/data/state/cache dirs under
-    /// waytty's state dir (~/.local/state/waytty/isolate/<name>). Opt-in,
-    /// except for --desktop gnome, which is isolated unless --no-isolate.
+    /// Isolate the session (the default; accepted for compatibility).
     #[arg(long)]
     isolate: bool,
 
-    /// Run --desktop gnome with your real XDG config/data/state/cache dirs,
-    /// sharing dconf and app data with your own GNOME session. The lock,
-    /// idle and suspend safeguards and the logind detachment still apply.
-    /// (Other desktops are never isolated without --isolate.)
+    /// Share your real XDG config/data/state/cache dirs, session bus and
+    /// runtime dir with the nested session. It then runs your autostart apps
+    /// and can rewrite your real settings (a nested Plasma can damage your
+    /// own Plasma). The logind detachment, and GNOME's lock, idle and suspend
+    /// safeguards, still apply.
     #[arg(long, conflicts_with = "isolate")]
     no_isolate: bool,
 
@@ -136,8 +142,8 @@ fn main() {
             1
         }
     };
-    if let Some(dir) = cleanup.gnome_runtime {
-        gnome::remove_runtime_dir(&dir);
+    if let Some(dir) = cleanup.child_runtime {
+        session::remove_runtime_dir(&dir);
     }
     if let Some(dir) = cleanup.private_runtime {
         let _ = std::fs::remove_dir_all(dir);
@@ -163,9 +169,18 @@ fn require_libpipewire() -> anyhow::Result<()> {
 /// KWin 6.8 dropped its QPainter renderer: nested, it composites with OpenGL
 /// only, and only if the host offers linux-dmabuf naming a render node it can
 /// open. Without that it quits ("The used windowing system requires
-/// compositing") and the screen stays black. So for Plasma, waytty offers
-/// linear dmabufs on the first usable render node and reads them with the CPU.
+/// compositing") and the screen stays black. So for Plasma 6.8+, waytty
+/// offers linear dmabufs on the first usable render node and reads them with
+/// the CPU. KWin 6.7 and older keep QPainter: offered dmabuf, they switch to
+/// OpenGL, which can come out black (seen on virtio-gpu), so they aren't.
 fn kde_render_node() -> Option<libc::dev_t> {
+    match kwin_version() {
+        Some(v) if v < (6, 8) => {
+            tracing::info!("KDE: KWin {}.{} renders with QPainter; not offering linux-dmabuf", v.0, v.1);
+            return None;
+        }
+        _ => {}
+    }
     match state::find_render_node() {
         Some((path, dev)) => {
             tracing::info!("KDE: using render node {} for KWin", path.display());
@@ -181,17 +196,32 @@ fn kde_render_node() -> Option<libc::dev_t> {
     }
 }
 
+/// KWin's (major, minor) version from `kwin_wayland --version`.
+fn kwin_version() -> Option<(u32, u32)> {
+    let out = std::process::Command::new("kwin_wayland").arg("--version").output().ok()?;
+    parse_kwin_version(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Parse "kwin 6.7.5" (or "kwin_wayland 6.8.0") into (6, 7).
+fn parse_kwin_version(s: &str) -> Option<(u32, u32)> {
+    let ver = s.split_whitespace().nth(1)?;
+    let mut it = ver.split('.').map(|n| n.parse::<u32>().ok());
+    Some((it.next()??, it.next()??))
+}
+
 /// Directories to remove on exit.
 #[derive(Default)]
 struct Cleanup {
     private_runtime: Option<PathBuf>,
-    gnome_runtime: Option<PathBuf>,
+    /// The nested session's own runtime dir (isolated sessions and GNOME).
+    child_runtime: Option<PathBuf>,
 }
 
 fn run(cli: Cli, cleanup: &mut Cleanup) -> anyhow::Result<i32> {
-    // A second GNOME on the user's own config would share dconf, GOA,
-    // Evolution and Tracker data with their real session, so GNOME is
-    // isolated by default.
+    // Every session is isolated unless --no-isolate: a nested desktop on the
+    // user's own config rewrites it (a nested Plasma damaged a live Plasma
+    // session that way), runs their autostart apps, and shares dconf, GOA,
+    // Evolution and Tracker data with their real session.
     let mut notes = Vec::new();
     let desktop = match cli.desktop {
         None if cli.command.is_empty() => {
@@ -201,10 +231,20 @@ fn run(cli: Cli, cleanup: &mut Cleanup) -> anyhow::Result<i32> {
         }
         d => d,
     };
-    let isolate = if desktop == Some(Desktop::Gnome) { !cli.no_isolate } else { cli.isolate };
+    let isolate = !cli.no_isolate;
+    if !isolate {
+        tty::user_message(
+            "waytty: warning: --no-isolate: the nested session uses your real config, data, state and cache dirs",
+        );
+    }
     let (mut launch, launch_notes) = session::launch(desktop, &cli.command, isolate)?;
     notes.extend(launch_notes);
     cleanup.private_runtime = session::ensure_runtime_dir()?;
+    if isolate && desktop != Some(Desktop::Gnome) {
+        let rt = session::child_runtime_dir("waytty-session")?;
+        launch.env.push(("XDG_RUNTIME_DIR".into(), rt.clone().into_os_string()));
+        cleanup.child_runtime = Some(rt);
+    }
 
     let (log_path, exclusive) = match &cli.log {
         Some(p) => (p.clone(), false),
@@ -227,6 +267,9 @@ fn run(cli: Cli, cleanup: &mut Cleanup) -> anyhow::Result<i32> {
     for note in &notes {
         tracing::info!("{note}");
     }
+    if !isolate {
+        tracing::warn!("--no-isolate: the nested session uses your real XDG config/data/state/cache dirs");
+    }
     session::become_subreaper();
 
     let gnome_opts = gnome::Options {
@@ -238,7 +281,7 @@ fn run(cli: Cli, cleanup: &mut Cleanup) -> anyhow::Result<i32> {
     };
     if desktop == Some(Desktop::Gnome) {
         require_libpipewire()?;
-        cleanup.gnome_runtime = Some(gnome::prepare(&mut launch, &gnome_opts)?);
+        cleanup.child_runtime = Some(gnome::prepare(&mut launch, &gnome_opts)?);
     }
 
     // Block the termination signals (calloop delivers them through a
@@ -319,7 +362,16 @@ fn run(cli: Cli, cleanup: &mut Cleanup) -> anyhow::Result<i32> {
     let mut state = State::new(display, event_loop.handle(), event_loop.get_signal(), term, &opts)?;
     tracing::info!("listening on WAYLAND_DISPLAY={}", state.socket_name.to_string_lossy());
 
-    child.env("WAYLAND_DISPLAY", &state.socket_name).env("XDG_SESSION_TYPE", "wayland");
+    match &cleanup.child_runtime {
+        Some(rt) => {
+            session::link_socket(rt, &state.socket_name)?;
+            child.env("WAYLAND_DISPLAY", session::ISOLATED_SOCKET);
+        }
+        None => {
+            child.env("WAYLAND_DISPLAY", &state.socket_name);
+        }
+    }
+    child.env("XDG_SESSION_TYPE", "wayland");
     if !cli.no_wlr_env {
         for (k, v) in [("WLR_BACKENDS", "wayland"), ("WLR_RENDERER", "pixman"), ("WLR_NO_HARDWARE_CURSORS", "1")] {
             if std::env::var_os(k).is_none() {
@@ -328,4 +380,18 @@ fn run(cli: Cli, cleanup: &mut Cleanup) -> anyhow::Result<i32> {
         }
     }
     guest::run(event_loop, &mut state, signals, child)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_kwin_version;
+
+    #[test]
+    fn kwin_versions() {
+        assert_eq!(parse_kwin_version("kwin 6.7.5\n"), Some((6, 7)));
+        assert_eq!(parse_kwin_version("kwin_wayland 6.8.0"), Some((6, 8)));
+        assert_eq!(parse_kwin_version("kwin 6.10"), Some((6, 10)));
+        assert_eq!(parse_kwin_version("garbage"), None);
+        assert_eq!(parse_kwin_version(""), None);
+    }
 }

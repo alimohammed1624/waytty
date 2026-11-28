@@ -28,21 +28,24 @@ const TERMINALS: &[(&str, &[&str])] = &[
     ("xterm", &["-e"]),
 ];
 
-/// Whether the user has a config of their own for `desktop`, looked up the
-/// way the WM does, with `config_home` as XDG_CONFIG_HOME.
-pub fn has_user_config(desktop: Desktop, config_home: &Path, home: &Path) -> bool {
+/// The WM arguments for a config of the user's own for `desktop`, looked up
+/// the way the WM does with `config_home` as XDG_CONFIG_HOME, or None if
+/// there is none. `home` is None for an isolated session: sway would
+/// otherwise still find `~/.sway/config` and `~/.i3/config` in the real
+/// home, so it gets the private config by path.
+pub fn user_config(desktop: Desktop, config_home: &Path, home: Option<&Path>) -> Option<Vec<OsString>> {
     match desktop {
-        Desktop::Labwc => config_home.join("labwc").is_dir(),
-        Desktop::Sway => [
-            home.join(".sway/config"),
-            config_home.join("sway/config"),
-            home.join(".i3/config"),
-            config_home.join("i3/config"),
-        ]
-        .iter()
-        .any(|p| p.exists()),
-        Desktop::Weston => config_home.join("weston.ini").exists(),
-        Desktop::Kde | Desktop::Gnome => true,
+        Desktop::Labwc => config_home.join("labwc").is_dir().then(Vec::new),
+        Desktop::Sway => {
+            let mut candidates = vec![config_home.join("sway/config"), config_home.join("i3/config")];
+            if let Some(home) = home {
+                candidates = vec![home.join(".sway/config"), candidates[0].clone(), home.join(".i3/config"), candidates[1].clone()];
+            }
+            let found = candidates.into_iter().find(|p| p.exists())?;
+            Some(vec!["-c".into(), found.into_os_string()])
+        }
+        Desktop::Weston => config_home.join("weston.ini").exists().then(Vec::new),
+        Desktop::Kde | Desktop::Gnome => Some(Vec::new()),
     }
 }
 
@@ -97,7 +100,7 @@ pub fn prepare(desktop: Desktop) -> anyhow::Result<(Vec<OsString>, String)> {
             note.push_str(if swaybg { ", background: swaybg)" } else { ", no swaybg for a background)" });
             write(
                 &dir.join("rc.xml"),
-                "<?xml version=\"1.0\"?>\n<!-- Written by waytty. Your own ~/.config/labwc replaces it. -->\n\
+                "<?xml version=\"1.0\"?>\n<!-- Written by waytty. A labwc config in the session's config dir replaces it. -->\n\
                  <labwc_config>\n  <core><decoration>server</decoration></core>\n  \
                  <placement><policy>center</policy></placement>\n</labwc_config>\n",
                 false,
@@ -129,7 +132,7 @@ pub fn prepare(desktop: Desktop) -> anyhow::Result<(Vec<OsString>, String)> {
             note.push(')');
             let t = term.as_ref().map_or("foot", |(_, t)| t.as_str()).to_string();
             let mut conf = format!(
-                "# Written by waytty. Your own ~/.config/sway/config replaces it.\n\
+                "# Written by waytty. A sway config in the session's config dir replaces it.\n\
                  set $mod Mod4\n\
                  set $term {t}\n\
                  output * bg #{BACKGROUND} solid_color\n\
@@ -164,7 +167,7 @@ pub fn prepare(desktop: Desktop) -> anyhow::Result<(Vec<OsString>, String)> {
         Desktop::Weston => {
             note.push(')');
             let mut ini = format!(
-                "# Written by waytty. Your own ~/.config/weston.ini replaces it.\n\
+                "# Written by waytty. A weston.ini in the session's config dir replaces it.\n\
                  [core]\nidle-time=0\n\n[shell]\nbackground-color=0xff{BACKGROUND}\npanel-position=top\nlocking=false\n"
             );
             if let Some((cmd, _)) = &term {
@@ -208,15 +211,22 @@ mod tests {
         std::fs::create_dir_all(&cfg).unwrap();
         std::fs::create_dir_all(&home).unwrap();
         for d in [Desktop::Labwc, Desktop::Sway, Desktop::Weston] {
-            assert!(!has_user_config(d, &cfg, &home), "{d:?}");
+            assert!(user_config(d, &cfg, Some(&home)).is_none(), "{d:?}");
         }
         std::fs::create_dir_all(cfg.join("labwc")).unwrap();
         std::fs::create_dir_all(home.join(".sway")).unwrap();
         std::fs::write(home.join(".sway/config"), "").unwrap();
         std::fs::write(cfg.join("weston.ini"), "").unwrap();
         for d in [Desktop::Labwc, Desktop::Sway, Desktop::Weston] {
-            assert!(has_user_config(d, &cfg, &home), "{d:?}");
+            assert!(user_config(d, &cfg, Some(&home)).is_some(), "{d:?}");
         }
+        // Isolated: the real home's sway config is ignored...
+        assert!(user_config(Desktop::Sway, &cfg, None).is_none());
+        // ...and a private one is passed by path, ahead of the real home's.
+        std::fs::create_dir_all(cfg.join("sway")).unwrap();
+        std::fs::write(cfg.join("sway/config"), "").unwrap();
+        let private = vec![OsString::from("-c"), cfg.join("sway/config").into_os_string()];
+        assert_eq!(user_config(Desktop::Sway, &cfg, None), Some(private));
         std::fs::remove_dir_all(&tmp).unwrap();
     }
 }

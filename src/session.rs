@@ -21,7 +21,7 @@ pub enum Desktop {
     /// KDE Plasma 6 (KWin), started with its own D-Bus session.
     Kde,
     /// GNOME Shell, run headless and viewed over its remote-desktop API
-    /// (isolated unless --no-isolate; needs pipewire and wireplumber).
+    /// (needs pipewire and wireplumber).
     Gnome,
     /// Weston with its desktop shell (the installer's choice where labwc
     /// isn't packaged).
@@ -72,10 +72,45 @@ pub fn config_dir() -> Option<PathBuf> {
 /// The private startkderc for `--desktop kde`.
 pub const KDE_STARTKDERC: &str = "[General][$i]\nsystemdBoot=false\n";
 
+/// A default (not locked) for `--desktop kde`: Baloo would otherwise index
+/// the whole home directory again for the nested session.
+pub const KDE_BALOOFILERC: &str = "[Basic Settings]\nIndexing-Enabled=false\n";
+
+/// Logind rejects this session id. With XDG_SESSION_ID unset, a desktop
+/// asks logind for "its" session, which for a process outside any session
+/// (an SSH command, anything under the systemd user manager) is the user's
+/// graphical session: the nested shell would set its LockedHint, take its
+/// sleep inhibitors and follow its Lock/Unlock signals. With this id the
+/// nested session has no logind session at all.
+pub const NO_SESSION_ID: &str = "waytty-no-session";
+
+/// The child's name for waytty's Wayland socket in an isolated session's
+/// private runtime dir (a symlink to the real socket). Not `wayland-N`, so a
+/// nested compositor picking its own socket name never trips over it.
+pub const ISOLATED_SOCKET: &str = "waytty";
+
+/// Variables an isolated session must not inherit: they point at the real
+/// session's buses, sockets and session manager.
+const ISOLATED_UNSET: &[&str] = &[
+    "DBUS_SESSION_BUS_ADDRESS",
+    "PIPEWIRE_REMOTE",
+    "PULSE_SERVER",
+    "SWAYSOCK",
+    "I3SOCK",
+    "GNOME_SETUP_DISPLAY",
+    "GNOME_DESKTOP_SESSION_ID",
+    "GNOME_KEYRING_CONTROL",
+    "SESSION_MANAGER",
+    "XDG_ACTIVATION_TOKEN",
+    "DESKTOP_STARTUP_ID",
+];
+
 /// What to run, and the extra environment for it.
 pub struct Launch {
     pub argv: Vec<OsString>,
     pub env: Vec<(OsString, OsString)>,
+    /// Private XDG dirs, session bus and runtime dir.
+    pub isolate: bool,
 }
 
 /// waytty's own state directory, `${XDG_STATE_HOME:-~/.local/state}/waytty`,
@@ -104,8 +139,14 @@ pub fn private_dir(dir: &Path) -> anyhow::Result<()> {
 
 /// The command and environment for `--desktop` / `COMMAND`, plus isolation.
 /// Also returns notes for the log (the log isn't open yet).
+///
+/// Isolated (the default), the session gets private XDG config, data,
+/// state and cache dirs, and its own D-Bus session bus (the presets other
+/// than GNOME and KDE run under `dbus-run-session`). The private runtime dir
+/// is set up later (see `child_runtime_dir`). Both modes get the logind
+/// detachment (`NO_SESSION_ID`).
 pub fn launch(desktop: Option<Desktop>, command: &[OsString], isolate: bool) -> anyhow::Result<(Launch, Vec<String>)> {
-    let mut env: Vec<(OsString, OsString)> = Vec::new();
+    let mut env: Vec<(OsString, OsString)> = vec![("XDG_SESSION_ID".into(), NO_SESSION_ID.into())];
     let mut notes = Vec::new();
     if let Some(d) = desktop {
         // Friendly error before the terminal is touched.
@@ -133,6 +174,14 @@ pub fn launch(desktop: Option<Desktop>, command: &[OsString], isolate: bool) -> 
             private_dir(&d)?;
             env.push((var.into(), d.into_os_string()));
         }
+        // Programs with file capabilities run in secure mode, where Mesa
+        // reads XDG_CACHE_HOME with secure_getenv, gets nothing, and puts
+        // its shader cache in the real ~/.cache. kwin_wayland is one
+        // (cap_sys_nice). Mesa reads these switches with plain getenv.
+        for var in ["MESA_SHADER_CACHE_DISABLE", "MESA_GLSL_CACHE_DISABLE"] {
+            env.push((var.into(), "true".into()));
+        }
+        notes.push(format!("isolated: private XDG dirs in {}", root.display()));
     }
     // The XDG_CONFIG_HOME the child will see.
     let child_config_home = env
@@ -140,15 +189,18 @@ pub fn launch(desktop: Option<Desktop>, command: &[OsString], isolate: bool) -> 
         .find(|(k, _)| k == "XDG_CONFIG_HOME")
         .map(|(_, v)| PathBuf::from(v))
         .or_else(config_home);
-    // A WM preset without a config of the user's own gets waytty's default.
+    // A WM preset without a config of its own (the isolated one, or the
+    // user's real one with --no-isolate) gets waytty's default.
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    let home = (!isolate).then_some(home.as_path());
     let mut wm_args = |d: Desktop| -> anyhow::Result<Vec<OsString>> {
-        let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
-        match &child_config_home {
-            Some(c) if crate::wmdefault::has_user_config(d, c, &home) => {
-                notes.push(format!("{}: using your own config", d.name()));
-                Ok(Vec::new())
+        match child_config_home.as_deref().and_then(|c| crate::wmdefault::user_config(d, c, home)) {
+            Some(args) => {
+                let whose = if isolate { "the isolated" } else { "your own" };
+                notes.push(format!("{}: using {whose} config", d.name()));
+                Ok(args)
             }
-            _ => {
+            None => {
                 let (args, note) = crate::wmdefault::prepare(d)?;
                 notes.push(note);
                 Ok(args)
@@ -175,6 +227,7 @@ pub fn launch(desktop: Option<Desktop>, command: &[OsString], isolate: bool) -> 
             let dir = state_dir()?.join("kde-xdg");
             private_dir(&dir)?;
             std::fs::write(dir.join("startkderc"), KDE_STARTKDERC).context("writing startkderc")?;
+            std::fs::write(dir.join("baloofilerc"), KDE_BALOOFILERC).context("writing baloofilerc")?;
             let mut dirs = dir.into_os_string();
             dirs.push(":");
             dirs.push(std::env::var_os("XDG_CONFIG_DIRS").unwrap_or_else(|| "/etc/xdg".into()));
@@ -185,7 +238,72 @@ pub fn launch(desktop: Option<Desktop>, command: &[OsString], isolate: bool) -> 
     if argv.is_empty() {
         bail!("no command given (use --desktop or `waytty -- COMMAND`)");
     }
-    Ok((Launch { argv, env }, notes))
+    // GNOME and KDE start their own private bus; give everything else one
+    // too, so D-Bus-activated services (dconf, portals, gvfs, terminals'
+    // servers) run in the isolated session, not the real one.
+    let argv = match desktop {
+        Some(Desktop::Gnome | Desktop::Kde) => argv,
+        _ if !isolate => argv,
+        _ if find_in_path(OsStr::new("dbus-run-session")).is_some() => {
+            [vec!["dbus-run-session".into(), "--".into()], argv].concat()
+        }
+        _ => {
+            // Never fall back to the real bus ($XDG_RUNTIME_DIR/bus is in
+            // the private runtime dir, so it doesn't exist there either).
+            notes.push("isolated: dbus-run-session not found; the session has no D-Bus session bus".into());
+            env.push(("DBUS_SESSION_BUS_ADDRESS".into(), "unix:path=/nonexistent/waytty-no-bus".into()));
+            argv
+        }
+    };
+    Ok((Launch { argv, env, isolate }, notes))
+}
+
+/// A private runtime dir for an isolated session,
+/// `$XDG_RUNTIME_DIR/waytty-<pid>`, mode 0700. Keeps the session off the
+/// real session's sockets (its bus, PipeWire and PulseAudio, the systemd
+/// user manager, the keyring). The caller removes it on exit with
+/// `remove_runtime_dir`.
+pub fn child_runtime_dir(prefix: &str) -> anyhow::Result<PathBuf> {
+    let base = std::env::var_os("XDG_RUNTIME_DIR").context("XDG_RUNTIME_DIR is not set")?;
+    let rt = PathBuf::from(base).join(format!("{prefix}-{}", std::process::id()));
+    DirBuilder::new().mode(0o700).create(&rt).with_context(|| format!("creating {}", rt.display()))?;
+    Ok(rt)
+}
+
+/// Make waytty's socket `socket_name` (in the real runtime dir) reachable
+/// as `ISOLATED_SOCKET` in the private runtime dir `rt`.
+pub fn link_socket(rt: &Path, socket_name: &OsStr) -> anyhow::Result<()> {
+    let base = std::env::var_os("XDG_RUNTIME_DIR").context("XDG_RUNTIME_DIR is not set")?;
+    let link = rt.join(ISOLATED_SOCKET);
+    std::os::unix::fs::symlink(Path::new(&base).join(socket_name), &link)
+        .with_context(|| format!("creating {}", link.display()))
+}
+
+/// Remove a private runtime dir, first unmounting FUSE filesystems that
+/// portal and gvfs daemons may have left there.
+pub fn remove_runtime_dir(dir: &Path) {
+    if let Ok(mounts) = std::fs::read_to_string("/proc/self/mountinfo") {
+        for line in mounts.lines() {
+            let Some(mp) = line.split(' ').nth(4) else { continue };
+            let mp = mp.replace("\\040", " ");
+            if Path::new(&mp).starts_with(dir) {
+                for prog in ["fusermount3", "fusermount"] {
+                    let ok = std::process::Command::new(prog)
+                        .args(["-u", "-z", &mp])
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status()
+                        .is_ok_and(|s| s.success());
+                    if ok {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if let Err(e) = std::fs::remove_dir_all(dir) {
+        tracing::warn!("removing {}: {e}", dir.display());
+    }
 }
 
 impl Launch {
@@ -195,6 +313,11 @@ impl Launch {
     pub fn command(&self, log: &File) -> anyhow::Result<std::process::Command> {
         use std::os::unix::process::CommandExt;
         let mut cmd = std::process::Command::new(&self.argv[0]);
+        if self.isolate {
+            for var in ISOLATED_UNSET {
+                cmd.env_remove(var);
+            }
+        }
         cmd.args(&self.argv[1..])
             .envs(self.env.iter().map(|(k, v)| (k, v)))
             .env_remove("WAYLAND_SOCKET")
