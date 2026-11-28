@@ -465,6 +465,15 @@ is cut short counts as "unknown", never as "nothing left". Only this
 fallback can miss a daemon: one that left both the process group and
 waytty's process tree while `/proc` can't be read.
 
+If waytty itself is killed (SIGKILL, say) and can't stop anything, the
+session's first process does it: a small watchdog (waytty itself, in the
+session's cgroup and process group) that started the real command and
+holds one end of a pipe only waytty can close. When waytty is gone it
+lazily unmounts the FUSE filesystems in the session's private runtime dir
+and kills the whole cgroup, itself included (without a cgroup: its process
+group and everything carrying `WAYTTY_SESSION`). Otherwise it only passes
+the command's exit status on to waytty.
+
 A panic runs the same teardown before waytty exits, then removes the private
 runtime dirs waytty made, lazily unmounting any FUSE filesystem left in
 them first. Isolated sessions run with `GVFS_DISABLE_FUSE=1`, so gvfs

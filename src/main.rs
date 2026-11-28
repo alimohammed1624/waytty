@@ -172,6 +172,11 @@ fn block_signals() {
 }
 
 fn main() {
+    // The session's watchdog (see `session::watchdog`), started by waytty.
+    let mut args = std::env::args_os();
+    if args.nth(1).is_some_and(|a| a == session::WATCHDOG_ARG) {
+        session::watchdog(args.collect());
+    }
     profile::init();
     let cli = Cli::parse();
     // Before the terminal is touched; re-executes on success.
@@ -400,6 +405,7 @@ fn run(cli: Cli, update_note: Option<String>, cleanup: &mut Cleanup) -> anyhow::
     let setup = term.tty.setup_modes(kitty_kbd, term.image_id);
     term.writer.push(setup);
 
+    launch.runtime_dir = cleanup.child_runtime.clone();
     let (mut child, gate) = launch.command(&child_log)?;
     if desktop == Some(Desktop::Gnome) {
         return gnome::run(term, signals, child, gate, &gnome_opts);

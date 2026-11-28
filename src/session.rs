@@ -147,6 +147,9 @@ pub struct Launch {
     pub env: Vec<(OsString, OsString)>,
     /// Private XDG dirs, session bus and runtime dir.
     pub isolate: bool,
+    /// The session's private runtime dir, if it has one: the watchdog
+    /// unmounts the FUSE filesystems left there if waytty dies.
+    pub runtime_dir: Option<PathBuf>,
 }
 
 /// waytty's own state directory, `${XDG_STATE_HOME:-~/.local/state}/waytty`,
@@ -408,7 +411,7 @@ pub fn launch(desktop: Option<Desktop>, command: &[OsString], isolate: bool) -> 
             argv
         }
     };
-    Ok((Launch { argv, env, isolate }, notes))
+    Ok((Launch { argv, env, isolate, runtime_dir: None }, notes))
 }
 
 /// A private runtime dir for an isolated session,
@@ -669,15 +672,18 @@ fn unescape_mountinfo(s: &str) -> Vec<u8> {
     out
 }
 
-/// The child starts as `/bin/sh` running this: it waits for a line on stdin
-/// (the gate pipe), then becomes the real command with stdin from
-/// /dev/null, keeping its pid. If waytty is gone before it opens the gate
-/// (EOF), it exits.
-const GATE_SCRIPT: &str = "IFS= read -r _ || exit 1; exec \"$@\" </dev/null";
+/// The hidden first argument that makes waytty the session's watchdog (see
+/// `watchdog`).
+pub const WATCHDOG_ARG: &str = "--waytty-watchdog";
 
-/// Holds the spawned child before it runs anything, so it can be put in its
-/// own cgroup first (see `contain`): no process of the session ever starts
-/// outside it.
+/// Gate messages: the session is in a cgroup of its own, or it isn't.
+const GATE_CGROUP: u8 = b'c';
+const GATE_NO_CGROUP: u8 = b'p';
+
+/// Holds the spawned child, the watchdog, before it runs anything, so it
+/// can be put in its own cgroup first (see `contain`): no process of the
+/// session ever starts outside it. The pipe stays open for as long as waytty
+/// runs: the watchdog takes its end of file for waytty's death.
 pub struct Gate {
     fd: OwnedFd,
     /// The real command's name, for messages.
@@ -685,23 +691,28 @@ pub struct Gate {
 }
 
 impl Gate {
-    /// Let the child exec the real command.
-    pub fn open(self) {
-        let n = unsafe { libc::write(self.fd.as_raw_fd(), b"\n".as_ptr().cast(), 1) };
+    /// Let the watchdog start the real command; `contained`: the session is
+    /// in a cgroup of its own. The write end is then kept open until waytty
+    /// exits (it is close-on-exec, so nothing else waytty starts holds it).
+    pub fn open(self, contained: bool) {
+        use std::os::fd::IntoRawFd;
+        let msg = if contained { GATE_CGROUP } else { GATE_NO_CGROUP };
+        let n = unsafe { libc::write(self.fd.as_raw_fd(), [msg].as_ptr().cast(), 1) };
         if n != 1 {
             tracing::warn!("starting {}: {}", self.name, std::io::Error::last_os_error());
         }
+        let _ = self.fd.into_raw_fd();
     }
 }
 
 impl Launch {
-    /// The child command: its own session and process group (so it never
-    /// touches our terminal and is stopped as a whole), output to `log`, and
-    /// no blocked signals. It waits at the returned `Gate` before running
-    /// the real command.
+    /// The child command: the watchdog (waytty itself, see `watchdog`) in
+    /// its own session and process group (so it never touches our terminal
+    /// and is stopped as a whole), output to `log`, and no blocked signals.
+    /// It waits at the returned `Gate` before starting the real command.
     pub fn command(&self, log: &File) -> anyhow::Result<(std::process::Command, Gate)> {
         use std::os::unix::process::CommandExt;
-        // The gate's shell would only report this in the log.
+        // The watchdog would only report this in the log.
         if find_in_path(&self.argv[0]).is_none() {
             bail!("`{}` not found (not in PATH, or not executable)", self.argv[0].to_string_lossy());
         }
@@ -710,13 +721,16 @@ impl Launch {
             return Err(std::io::Error::last_os_error()).context("creating a pipe");
         }
         let (gate_read, gate_write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
-        let mut cmd = std::process::Command::new("/bin/sh");
+        // This very binary, even if it was replaced or deleted since.
+        let mut cmd = std::process::Command::new("/proc/self/exe");
+        cmd.arg0("waytty-watchdog");
         if self.isolate {
             for var in ISOLATED_UNSET {
                 cmd.env_remove(var);
             }
         }
-        cmd.args([OsStr::new("-c"), OsStr::new(GATE_SCRIPT), OsStr::new("waytty")])
+        cmd.arg(WATCHDOG_ARG)
+            .arg(self.runtime_dir.as_deref().map(Path::as_os_str).unwrap_or_default())
             .args(&self.argv)
             .envs(self.env.iter().map(|(k, v)| (k, v)))
             .env(SESSION_TAG_VAR, session_tag())
@@ -736,6 +750,190 @@ impl Launch {
         }
         let name = Path::new(&self.argv[0]).file_name().unwrap_or(self.argv[0].as_os_str()).to_string_lossy().into_owned();
         Ok((cmd, Gate { fd: gate_write, name }))
+    }
+}
+
+/// The desktop the watchdog started (0: none, or reaped).
+static WATCHED: AtomicI32 = AtomicI32::new(0);
+
+/// A handler that does nothing: SIGCHLD only has to interrupt `ppoll`.
+extern "C" fn ignore_signal(_: libc::c_int) {}
+
+extern "C" fn forward_signal(sig: libc::c_int) {
+    let pid = WATCHED.load(Ordering::Relaxed);
+    if pid > 0 {
+        unsafe { libc::kill(pid, sig) };
+    }
+}
+
+/// `waytty --waytty-watchdog RUNTIME_DIR COMMAND...`: the session's first
+/// process, in its cgroup and process group, holding the gate pipe on stdin.
+///
+/// It waits at the gate, then starts COMMAND (stdin from /dev/null) and
+/// exits with its status (128 + the signal if it was killed), forwarding
+/// termination signals sent to it alone. waytty never closes its end of the
+/// pipe, so end of file means waytty died without a teardown (SIGKILL, say):
+/// the watchdog then lazily unmounts the FUSE filesystems in RUNTIME_DIR (if
+/// not empty) and kills the whole session, itself included, through its
+/// cgroup's `cgroup.kill`; without a cgroup, every process of its process
+/// group and every process carrying the session tag (see `SESSION_TAG_VAR`).
+///
+/// waytty itself rather than a shell: no quoting, a real cgroup check, and
+/// the same /proc scan as teardown.
+pub fn watchdog(args: Vec<OsString>) -> ! {
+    unsafe { libc::prctl(libc::PR_SET_NAME, c"waytty-watchdog".as_ptr()) };
+    let [runtime_dir, program, rest @ ..] = &args[..] else {
+        eprintln!("waytty: {WATCHDOG_ARG} needs a runtime dir and a command");
+        std::process::exit(2);
+    };
+    // waytty starts it in a session of its own: its process group is the
+    // session's, never someone else's.
+    if unsafe { libc::getsid(0) } != std::process::id() as i32 {
+        eprintln!("waytty: {WATCHDOG_ARG} is for waytty's own use");
+        std::process::exit(2);
+    }
+    let read = |fd: i32| loop {
+        let mut b = 0u8;
+        let n = unsafe { libc::read(fd, (&raw mut b).cast(), 1) };
+        if n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        break (n == 1).then_some(b);
+    };
+    // waytty gone before it opened the gate: nothing was started.
+    let Some(msg) = read(0) else { std::process::exit(1) };
+    let cg_kill = if msg == GATE_CGROUP { own_cgroup_kill() } else { None };
+    // The pipe moves to a close-on-exec fd; the command gets /dev/null.
+    let guard = unsafe { libc::fcntl(0, libc::F_DUPFD_CLOEXEC, 3) };
+    let null = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+    if guard < 0 || null < 0 || unsafe { libc::dup2(null, 0) } < 0 {
+        eprintln!("waytty-watchdog: {}", std::io::Error::last_os_error());
+        std::process::exit(1);
+    }
+    unsafe { libc::close(null) };
+
+    let child = match std::process::Command::new(program).args(rest).spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("waytty: starting {}: {e}", program.to_string_lossy());
+            std::process::exit(if e.kind() == std::io::ErrorKind::NotFound { 127 } else { 126 });
+        }
+    };
+    // What only the command was to inherit (GNOME's address pipe): a pipe
+    // held open here too would never report its end.
+    for fd in 3..4096 {
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if flags >= 0 && flags & libc::FD_CLOEXEC == 0 {
+            unsafe { libc::close(fd) };
+        }
+    }
+    let pid = child.id() as i32;
+    drop(child);
+    WATCHED.store(pid, Ordering::Relaxed);
+    for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGQUIT] {
+        unsafe { libc::signal(sig, forward_signal as *const () as libc::sighandler_t) };
+    }
+    // SIGCHLD stays blocked except while waiting in ppoll, so the
+    // command's exit always interrupts the wait.
+    unsafe {
+        libc::signal(libc::SIGCHLD, ignore_signal as *const () as libc::sighandler_t);
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGCHLD);
+        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+    }
+    // Only waytty writes to the pipe, and only the gate message: wait for
+    // its end (waytty died) or the command's exit. When both have come,
+    // waytty's death wins: the command may have exited because of it.
+    let waytty_gone = || {
+        let mut pfd = libc::pollfd { fd: guard, events: libc::POLLIN, revents: 0 };
+        (unsafe { libc::poll(&mut pfd, 1, 0) }) == 1 && read(guard).is_none()
+    };
+    loop {
+        if waytty_gone() {
+            break;
+        }
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let exited = unsafe {
+            libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT)
+        } == 0
+            && unsafe { info.si_pid() } == pid;
+        if exited {
+            WATCHED.store(0, Ordering::Relaxed);
+            let mut status = 0;
+            unsafe { libc::waitpid(pid, &mut status, 0) };
+            let code = if libc::WIFEXITED(status) {
+                libc::WEXITSTATUS(status)
+            } else if libc::WIFSIGNALED(status) {
+                128 + libc::WTERMSIG(status)
+            } else {
+                1
+            };
+            std::process::exit(code);
+        }
+        let mut pfd = libc::pollfd { fd: guard, events: libc::POLLIN, revents: 0 };
+        let mut unblocked: libc::sigset_t = unsafe { std::mem::zeroed() };
+        unsafe {
+            libc::sigemptyset(&mut unblocked);
+            libc::ppoll(&mut pfd, 1, std::ptr::null(), &unblocked);
+        }
+    }
+    eprintln!("waytty-watchdog: waytty is gone; stopping the session");
+    if !runtime_dir.is_empty() {
+        unmount_fuse_under(Path::new(runtime_dir));
+    }
+    if let Some(fd) = cg_kill
+        && unsafe { libc::write(fd.as_raw_fd(), b"1".as_ptr().cast(), 1) } == 1
+    {
+        // Killed with the rest of the cgroup.
+        loop {
+            unsafe { libc::pause() };
+        }
+    }
+    let pgid = unsafe { libc::getpgrp() };
+    let tag = std::env::var(SESSION_TAG_VAR).ok();
+    let mut procs = SCAN.lock().unwrap_or_else(|p| p.into_inner());
+    for _ in 0..50 {
+        let mut found = 0;
+        let scanned = scan_session(pgid, tag.as_deref(), &mut procs[..], |p| {
+            unsafe { libc::kill(p, libc::SIGKILL) };
+            found += 1;
+        });
+        let complete = match scanned {
+            Some((n, complete)) => {
+                for p in procs[..n].iter().filter(|p| p.member) {
+                    unsafe { libc::kill(p.pid, libc::SIGKILL) };
+                    found += 1;
+                }
+                complete
+            }
+            None => false,
+        };
+        if complete && found == 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    unsafe { libc::kill(-pgid, libc::SIGKILL) };
+    std::process::exit(137);
+}
+
+/// The watchdog's own cgroup's `cgroup.kill`, opened, if that cgroup is one
+/// waytty made for the session (`contain`): never a cgroup it merely runs in.
+fn own_cgroup_kill() -> Option<OwnedFd> {
+    let cg = cgroup_of("self")?;
+    let name = cg.rsplit('/').next()?;
+    if !name.starts_with("waytty-") {
+        eprintln!("waytty-watchdog: not in a session cgroup ({cg})");
+        return None;
+    }
+    let path = cgroup2_mount()?.join(cg.trim_start_matches('/')).join("cgroup.kill");
+    match OpenOptions::new().write(true).custom_flags(libc::O_CLOEXEC).open(&path) {
+        Ok(f) => Some(f.into()),
+        Err(e) => {
+            eprintln!("waytty-watchdog: {}: {e}", path.display());
+            None
+        }
     }
 }
 
@@ -843,15 +1041,17 @@ static CG_OWN_DIR: OnceLock<std::ffi::CString> = OnceLock::new();
 /// 2. A new cgroup in a delegated subtree waytty runs in (a cgroup with
 ///    systemd's `user.delegate` mark), removed again after teardown.
 /// 3. Neither: teardown falls back to the process group and /proc.
-pub fn contain(pid: i32, name: &str) {
+///
+/// Returns whether the child is in a cgroup of its own.
+pub fn contain(pid: i32, name: &str) -> bool {
     #[cfg(debug_assertions)]
     if DEBUG_NO_CGROUP.load(Ordering::Relaxed) {
         tracing::warn!("WAYTTY_DEBUG_NO_CGROUP=1: no cgroup for the session");
-        return;
+        return false;
     }
     let Some(mount) = cgroup2_mount() else {
         tracing::warn!("no cgroup v2 mount; stopping the session through its process group and /proc");
-        return;
+        return false;
     };
     let scope = systemd_scope(pid, name, &mount);
     let (how, dir) = match scope {
@@ -863,7 +1063,7 @@ pub fn contain(pid: i32, name: &str) {
                     "no cgroup for the session (user scope: {scope_err:#}; delegated cgroup: {e:#}); \
                      stopping it through its process group and /proc"
                 );
-                return;
+                return false;
             }
         },
     };
@@ -871,6 +1071,7 @@ pub fn contain(pid: i32, name: &str) {
         Ok(()) => tracing::info!("session in {how} {}", dir.display()),
         Err(e) => tracing::warn!("session in {how} {}, but {e:#}; stopping it through its process group and /proc", dir.display()),
     }
+    true
 }
 
 /// Where cgroup v2 is mounted (normally /sys/fs/cgroup).

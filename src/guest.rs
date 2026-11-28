@@ -250,10 +250,10 @@ pub fn run<G: Guest>(
     let pgid = proc.id() as i32;
     g.core().child_pid = Some(pgid);
     tty::CHILD_PGID.store(pgid, Ordering::Relaxed);
-    // The child waits at the gate until it is in its cgroup.
-    session::contain(pgid, &gate.name);
-    tracing::info!(pid = pgid, "spawned {}", gate.name);
-    gate.open();
+    // The watchdog waits at the gate until it is in its cgroup.
+    let contained = session::contain(pgid, &gate.name);
+    tracing::info!(pid = pgid, "spawned {} (under waytty's watchdog)", gate.name);
+    gate.open(contained);
     crate::profile::mark("child_spawned");
     g.started();
 
