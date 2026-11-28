@@ -8,7 +8,8 @@
 //! skips Pixman and copies just the damaged rectangles straight from the
 //! buffer with streaming loads, converting the pixel format on the way.
 //! Anything else (popups, subsurfaces, a second window, scaling, an
-//! unsupported format) goes through Pixman as before.
+//! unsupported format, a buffer with alpha that isn't declared opaque and
+//! isn't over plain black) goes through Pixman as before.
 
 use smithay::{
     backend::allocator::{
@@ -17,7 +18,8 @@ use smithay::{
     },
     backend::renderer::utils::{CommitCounter, with_renderer_surface_state},
     reexports::wayland_server::protocol::wl_surface::WlSurface,
-    utils::Transform,
+    utils::{Logical, Rectangle, Transform},
+    wayland::compositor::{RectangleKind, RegionAttributes, SurfaceAttributes, with_states},
     wayland::dmabuf::get_dmabuf,
 };
 
@@ -53,10 +55,11 @@ impl DirectReadback {
     }
 
     /// Copy what changed in `surface`'s dmabuf into `fb` (XRGB8888, stride in
-    /// pixels). Returns the damage, or None if the surface doesn't qualify
-    /// (then nothing was touched).
-    pub fn read(&mut self, surface: &WlSurface, size: (u32, u32), fb: &mut [u32], fb_stride: usize) -> Option<Vec<Rect>> {
-        let r = self.try_read(surface, size, fb, fb_stride);
+    /// pixels). `black_beneath`: everything below the surface composes to
+    /// opaque black. Returns the damage, or None if the surface doesn't
+    /// qualify (then nothing was touched).
+    pub fn read(&mut self, surface: &WlSurface, black_beneath: bool, size: (u32, u32), fb: &mut [u32], fb_stride: usize) -> Option<Vec<Rect>> {
+        let r = self.try_read(surface, black_beneath, size, fb, fb_stride);
         self.note(r.as_ref().err().copied());
         r.ok()
     }
@@ -72,7 +75,14 @@ impl DirectReadback {
         }
     }
 
-    fn try_read(&mut self, surface: &WlSurface, size: (u32, u32), fb: &mut [u32], fb_stride: usize) -> Result<Vec<Rect>, &'static str> {
+    fn try_read(
+        &mut self,
+        surface: &WlSurface,
+        black_beneath: bool,
+        size: (u32, u32),
+        fb: &mut [u32],
+        fb_stride: usize,
+    ) -> Result<Vec<Rect>, &'static str> {
         let (w, h) = size;
         let since = self.last.as_ref().filter(|(s, _)| s == surface).map(|(_, c)| *c);
         let (dmabuf, commit, damage) = with_renderer_surface_state(surface, |s| {
@@ -105,6 +115,12 @@ impl DirectReadback {
 
         let fmt = dmabuf.format();
         let convert = converter(fmt.code).ok_or("unsupported format")?;
+        // The copy drops alpha and hides everything below. That is right for
+        // an opaque surface, and for any surface over opaque black (buffers
+        // are premultiplied: colour over black is the colour itself).
+        if has_alpha(fmt.code) && !black_beneath && !opaque_region_covers(surface, w, h) {
+            return Err("alpha format, not declared opaque, over something other than black");
+        }
         let bsize = dmabuf.size();
         if dmabuf.num_planes() != 1 || fmt.modifier != Modifier::Linear || (bsize.w, bsize.h) != (w as i32, h as i32) {
             return Err("not a single linear plane of the output's size");
@@ -154,6 +170,30 @@ impl DirectReadback {
     }
 }
 
+/// Whether `code` (one `converter` supports) carries alpha.
+fn has_alpha(code: Fourcc) -> bool {
+    !matches!(code, Fourcc::Xrgb8888 | Fourcc::Xbgr8888 | Fourcc::Xrgb2101010 | Fourcc::Xbgr2101010)
+}
+
+/// Whether `surface`'s opaque region (wl_surface.set_opaque_region) covers
+/// all of it, (0, 0, w, h) in surface coordinates.
+fn opaque_region_covers(surface: &WlSurface, w: u32, h: u32) -> bool {
+    let region = with_states(surface, |states| states.cached_state.get::<SurfaceAttributes>().current().opaque_region.clone());
+    region.is_some_and(|r| region_covers(&r, Rectangle::from_size((w as i32, h as i32).into())))
+}
+
+/// Whether `region` (applied in order) covers all of `full`.
+fn region_covers(region: &RegionAttributes, full: Rectangle<i32, Logical>) -> bool {
+    let mut covered: Vec<Rectangle<i32, Logical>> = Vec::new();
+    for &(kind, rect) in &region.rects {
+        match kind {
+            RectangleKind::Add => covered.push(rect),
+            RectangleKind::Subtract => covered = covered.into_iter().flat_map(|c| c.subtract_rect(rect)).collect(),
+        }
+    }
+    full.subtract_rects(covered).is_empty()
+}
+
 type Convert = fn(&[u32], &mut [u32]);
 
 /// Row converter from a dmabuf format to XRGB8888, if supported.
@@ -195,5 +235,40 @@ mod tests {
         converter(Fourcc::Abgr2101010).unwrap()(&[p], &mut out);
         assert_eq!(out[0], 0x0180ff);
         assert!(converter(Fourcc::Nv12).is_none());
+    }
+
+    #[test]
+    fn alpha_formats() {
+        assert!(!has_alpha(Fourcc::Xrgb8888));
+        assert!(!has_alpha(Fourcc::Xbgr2101010));
+        assert!(has_alpha(Fourcc::Argb8888));
+        assert!(has_alpha(Fourcc::Argb2101010));
+    }
+
+    #[test]
+    fn opaque_region_coverage() {
+        let full = Rectangle::from_size((100, 50).into());
+        let r = |kind, x, y, w, h| (kind, Rectangle::new((x, y).into(), (w, h).into()));
+        let region = |rects| RegionAttributes { rects };
+        assert!(!region_covers(&region(vec![]), full));
+        assert!(region_covers(&region(vec![r(RectangleKind::Add, 0, 0, 100, 50)]), full));
+        assert!(region_covers(&region(vec![r(RectangleKind::Add, -5, -5, 200, 200)]), full));
+        assert!(region_covers(
+            &region(vec![r(RectangleKind::Add, 0, 0, 100, 20), r(RectangleKind::Add, 0, 20, 100, 30)]),
+            full
+        ));
+        assert!(!region_covers(&region(vec![r(RectangleKind::Add, 0, 0, 100, 49)]), full));
+        assert!(!region_covers(
+            &region(vec![r(RectangleKind::Add, 0, 0, 100, 50), r(RectangleKind::Subtract, 10, 10, 1, 1)]),
+            full
+        ));
+        assert!(region_covers(
+            &region(vec![
+                r(RectangleKind::Add, 0, 0, 100, 50),
+                r(RectangleKind::Subtract, 10, 10, 1, 1),
+                r(RectangleKind::Add, 0, 0, 50, 50)
+            ]),
+            full
+        ));
     }
 }

@@ -320,7 +320,7 @@ impl State {
     /// The output is exactly one window whose surface is a dmabuf the size
     /// of the output, with nothing on top: read it without Pixman.
     fn render_direct(&mut self, w: u32, h: u32) -> Option<Vec<Rect>> {
-        let surface = match self.direct_surface() {
+        let (surface, black_beneath) = match self.direct_surface(w, h) {
             Ok(s) => s,
             Err(why) => {
                 self.direct.note(Some(why));
@@ -330,7 +330,7 @@ impl State {
         let fb_img = self.fb.as_mut()?;
         let stride_px = fb_img.stride() / 4;
         let fb: &mut [u32] = unsafe { std::slice::from_raw_parts_mut(fb_img.data(), stride_px * fb_img.height()) };
-        self.direct.read(&surface, (w, h), fb, stride_px)
+        self.direct.read(&surface, black_beneath, (w, h), fb, stride_px)
     }
 
     /// The surface that is the whole output: the topmost surface with a
@@ -338,9 +338,18 @@ impl State {
     /// KWin 6.8 draws its output into a subsurface, above a single-pixel
     /// background on the toplevel and below empty subsurfaces it keeps for
     /// overlay planes. `DirectReadback::read` checks that it is a dmabuf of
-    /// the output's size, which then hides everything below it.
-    fn direct_surface(&self) -> Result<WlSurface, &'static str> {
+    /// the output's size, and that nothing below it can show through.
+    ///
+    /// Also returns whether everything below it composes to opaque black:
+    /// only black single-pixel buffers, one of them opaque and covering the
+    /// output (KWin 6.8's background). Then even a translucent surface reads
+    /// right, as its premultiplied colour over black is the colour itself.
+    /// KWin 6.8 draws into an alpha format (AR30) and declares no opaque
+    /// region.
+    fn direct_surface(&self, w: u32, h: u32) -> Result<(WlSurface, bool), &'static str> {
+        use smithay::backend::renderer::utils::with_renderer_surface_state;
         use smithay::wayland::compositor::{SubsurfaceCachedState, TraversalAction, with_surface_tree_downward};
+        use smithay::wayland::single_pixel_buffer::get_single_pixel_buffer;
         let mut windows = self.space.elements();
         let window = windows.next().ok_or("no window")?;
         if windows.next().is_some() {
@@ -369,17 +378,26 @@ impl State {
             |surface, states, at| tree.push((surface.clone(), offset(states, *at))),
             |_, _, _| true,
         );
-        for (surface, at) in tree {
-            let mapped =
-                smithay::backend::renderer::utils::with_renderer_surface_state(&surface, |s| s.buffer().is_some()).unwrap_or(false);
-            if !mapped {
-                continue;
-            }
-            if at != (0, 0).into() {
-                return Err("a surface is above the output's surface");
-            }
-            return Ok(surface);
+        let mapped = |surface: &WlSurface| with_renderer_surface_state(surface, |s| s.buffer().is_some()).unwrap_or(false);
+        let mut mapped_tree = tree.into_iter().filter(|(surface, _)| mapped(surface));
+        let (top, at) = mapped_tree.next().ok_or("no buffer")?;
+        if at != (0, 0).into() {
+            return Err("a surface is above the output's surface");
         }
-        Err("no buffer")
+        // Below the top surface: (black, opaque and covering the output).
+        let below: Vec<Option<(bool, bool)>> = mapped_tree
+            .map(|(surface, at)| {
+                with_renderer_surface_state(&surface, |s| {
+                    let px = get_single_pixel_buffer(s.buffer()?).ok()?;
+                    let black = px.r == 0 && px.g == 0 && px.b == 0;
+                    let covers = at == (0, 0).into() && s.view().is_some_and(|v| v.dst == (w as i32, h as i32).into());
+                    Some((black, px.a == u32::MAX && covers))
+                })
+                .flatten()
+            })
+            .collect();
+        let black_beneath = below.iter().all(|b| b.is_some_and(|(black, _)| black))
+            && below.iter().any(|b| b.is_some_and(|(_, opaque_cover)| opaque_cover));
+        Ok((top, black_beneath))
     }
 }
