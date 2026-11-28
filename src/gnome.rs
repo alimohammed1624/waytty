@@ -70,12 +70,16 @@ const ADDR_FD: RawFd = 3;
 const NO_SESSION_ID: &str = "waytty-no-session";
 
 /// Runs inside the private `dbus-run-session`: PipeWire, WirePlumber, then
-/// GNOME Shell. The bus address goes to waytty through fd 3.
+/// GNOME Shell. PipeWire and WirePlumber always get waytty's own config and
+/// state dirs ($WAYTTY_PW_HOME), so even without isolation they never read
+/// or write the user's audio setup. The bus address goes to waytty through
+/// fd 3.
 const SCRIPT: &str = r#"
-pipewire 3>&- &
+pw() { XDG_CONFIG_HOME="$WAYTTY_PW_HOME/config" XDG_STATE_HOME="$WAYTTY_PW_HOME/state" "$@" 3>&- & }
+pw pipewire
 i=0
 while [ ! -S "$XDG_RUNTIME_DIR/pipewire-0" ] && [ $i -lt 100 ]; do sleep 0.05; i=$((i+1)); done
-wireplumber 3>&- &
+pw wireplumber
 printf '%s\n' "$DBUS_SESSION_BUS_ADDRESS" >&3
 exec 3>&-
 exec gnome-shell --headless --wayland --no-x11
@@ -86,6 +90,8 @@ pub struct Options {
     pub xkb_variant: String,
     pub xkb_options: Option<String>,
     pub max_fps: u32,
+    /// The session has private XDG dirs (the default).
+    pub isolate: bool,
 }
 
 pub fn argv() -> Vec<OsString> {
@@ -93,7 +99,9 @@ pub fn argv() -> Vec<OsString> {
 }
 
 /// Settings for the nested session, as a dconf keyfile. The safety keys are
-/// locked (see `LOCKED`); the rest are defaults the user may change.
+/// locked (see `LOCKED`). When isolated, it also has defaults the user may
+/// change (keymap, animations, no welcome dialog); without isolation the
+/// user's own settings apply instead.
 fn dconf_keyfile(opts: &Options) -> String {
     // XKB names are plain identifiers; keep anything else out of the keyfile.
     let clean = |s: &str| s.chars().filter(|c| c.is_ascii_alphanumeric() || "_-:()".contains(*c)).collect::<String>();
@@ -111,8 +119,7 @@ fn dconf_keyfile(opts: &Options) -> String {
         .map(|o| format!("'{o}'"))
         .collect::<Vec<_>>()
         .join(", ");
-    format!(
-        "[org/gnome/desktop/screensaver]
+    let safety = "[org/gnome/desktop/screensaver]
 lock-enabled=false
 ubuntu-lock-on-suspend=false
 idle-activation-enabled=false
@@ -130,7 +137,12 @@ sleep-inactive-ac-type='nothing'
 sleep-inactive-battery-type='nothing'
 idle-dim=false
 power-button-action='nothing'
-
+";
+    if !opts.isolate {
+        return safety.to_string();
+    }
+    format!(
+        "{safety}
 [org/gnome/desktop/input-sources]
 sources=[('xkb', '{layout}')]
 xkb-options=@as [{xkb_options}]
@@ -195,9 +207,10 @@ pub fn prepare(launch: &mut Launch, opts: &Options) -> anyhow::Result<PathBuf> {
 }
 
 fn configure(launch: &mut Launch, opts: &Options, rt: &Path) -> anyhow::Result<()> {
-    let config = launch.env_var("XDG_CONFIG_HOME").map(PathBuf::from).context("GNOME needs isolated dirs")?;
-    let wp = config.join("wireplumber/wireplumber.conf.d");
+    let pw_home = session::state_dir()?.join("gnome-pipewire");
+    let wp = pw_home.join("config/wireplumber/wireplumber.conf.d");
     session::private_dir(&wp)?;
+    session::private_dir(&pw_home.join("state"))?;
     std::fs::write(wp.join("90-waytty.conf"), WIREPLUMBER_CONF).context("writing the WirePlumber config")?;
 
     let dir = session::state_dir()?.join("gnome-dconf");
@@ -216,13 +229,15 @@ fn configure(launch: &mut Launch, opts: &Options, rt: &Path) -> anyhow::Result<(
     if !out.status.success() {
         bail!("dconf compile failed: {}", String::from_utf8_lossy(&out.stderr).trim());
     }
-    // The user database lives in the isolated XDG_CONFIG_HOME; the waytty
-    // database below it supplies (and locks) the settings above.
+    // The user database is $XDG_CONFIG_HOME/dconf/user (isolated, or the
+    // user's own with --no-isolate); the waytty database below it supplies
+    // and locks the settings above.
     let profile = dir.join("profile");
     std::fs::write(&profile, format!("user-db:user\nfile-db:{}\n", db.display())).context("writing dconf profile")?;
 
     for (k, v) in [
         ("XDG_RUNTIME_DIR", rt.as_os_str()),
+        ("WAYTTY_PW_HOME", pw_home.as_os_str()),
         ("DCONF_PROFILE", profile.as_os_str()),
         ("XDG_SESSION_ID", NO_SESSION_ID.as_ref()),
         ("XDG_SESSION_TYPE", "wayland".as_ref()),
@@ -233,7 +248,7 @@ fn configure(launch: &mut Launch, opts: &Options, rt: &Path) -> anyhow::Result<(
     ] {
         launch.env.push((k.into(), v.to_owned()));
     }
-    tracing::info!("GNOME runtime dir {}", rt.display());
+    tracing::info!(isolate = opts.isolate, "GNOME runtime dir {}", rt.display());
     Ok(())
 }
 
@@ -985,14 +1000,25 @@ mod tests {
 
     #[test]
     fn keyfile_layout() {
-        let opts = Options { xkb_layout: "de".into(), xkb_variant: "nodeadkeys".into(), xkb_options: Some("caps:escape".into()), max_fps: 30 };
+        let opts = Options {
+            xkb_layout: "de".into(),
+            xkb_variant: "nodeadkeys".into(),
+            xkb_options: Some("caps:escape".into()),
+            max_fps: 30,
+            isolate: true,
+        };
         let k = dconf_keyfile(&opts);
         assert!(k.contains("sources=[('xkb', 'de+nodeadkeys')]"));
         assert!(k.contains("xkb-options=@as ['caps:escape']"));
-        let opts = Options { xkb_layout: "us'] evil".into(), xkb_variant: String::new(), xkb_options: None, max_fps: 30 };
+        let mut opts = Options { xkb_layout: "us'] evil".into(), xkb_variant: String::new(), xkb_options: None, max_fps: 30, isolate: true };
         let k = dconf_keyfile(&opts);
         assert!(k.contains("sources=[('xkb', 'usevil')]"));
         assert!(k.contains("xkb-options=@as []"));
+        // Without isolation only the safety keys are set.
+        opts.isolate = false;
+        let k = dconf_keyfile(&opts);
+        assert!(k.contains("disable-lock-screen=true"));
+        assert!(!k.contains("input-sources") && !k.contains("enable-animations"));
         assert!(k.contains("lock-enabled=false"));
     }
 }

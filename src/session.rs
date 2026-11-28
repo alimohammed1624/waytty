@@ -21,7 +21,7 @@ pub enum Desktop {
     /// KDE Plasma 6 (KWin), started with its own D-Bus session.
     Kde,
     /// GNOME Shell, run headless and viewed over its remote-desktop API
-    /// (always isolated; needs pipewire and wireplumber).
+    /// (isolated unless --no-isolate; needs pipewire and wireplumber).
     Gnome,
 }
 
@@ -108,9 +108,7 @@ pub fn launch(desktop: Option<Desktop>, command: &[OsString], isolate: bool) -> 
             }
         }
     }
-    // A second GNOME on the user's own config would share dconf, GOA,
-    // Evolution and Tracker data with the real session: always isolate it.
-    if isolate || desktop == Some(Desktop::Gnome) {
+    if isolate {
         let name = match desktop {
             Some(d) => d.name().to_string(),
             None => Path::new(&argv[0])
@@ -134,11 +132,6 @@ pub fn launch(desktop: Option<Desktop>, command: &[OsString], isolate: bool) -> 
 }
 
 impl Launch {
-    /// The value this launch sets for `var`, if any.
-    pub fn env_var(&self, var: &str) -> Option<&OsStr> {
-        self.env.iter().rev().find(|(k, _)| k == var).map(|(_, v)| v.as_os_str())
-    }
-
     /// The child command: its own session and process group (so it never
     /// touches our terminal and is stopped as a whole), output to `log`, and
     /// no blocked signals.

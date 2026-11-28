@@ -61,10 +61,17 @@ struct Cli {
     desktop: Option<Desktop>,
 
     /// Give the nested session private XDG config/data/state/cache dirs under
-    /// waytty's state dir (~/.local/state/waytty/isolate/<name>). Always on
-    /// for --desktop gnome.
+    /// waytty's state dir (~/.local/state/waytty/isolate/<name>). Opt-in,
+    /// except for --desktop gnome, which is isolated unless --no-isolate.
     #[arg(long)]
     isolate: bool,
+
+    /// Run --desktop gnome with your real XDG config/data/state/cache dirs,
+    /// sharing dconf and app data with your own GNOME session. The lock,
+    /// idle and suspend safeguards and the logind detachment still apply.
+    /// (Other desktops are never isolated without --isolate.)
+    #[arg(long, conflicts_with = "isolate")]
+    no_isolate: bool,
 
     /// Graphics protocol selection.
     #[arg(long, value_enum, default_value_t = GraphicsMode::Auto)]
@@ -140,7 +147,11 @@ struct Cleanup {
 }
 
 fn run(cli: Cli, cleanup: &mut Cleanup) -> anyhow::Result<i32> {
-    let mut launch = session::launch(cli.desktop, &cli.command, cli.isolate)?;
+    // A second GNOME on the user's own config would share dconf, GOA,
+    // Evolution and Tracker data with their real session, so GNOME is
+    // isolated by default.
+    let isolate = if cli.desktop == Some(Desktop::Gnome) { !cli.no_isolate } else { cli.isolate };
+    let mut launch = session::launch(cli.desktop, &cli.command, isolate)?;
     cleanup.private_runtime = session::ensure_runtime_dir()?;
 
     let (log_path, exclusive) = match &cli.log {
@@ -168,6 +179,7 @@ fn run(cli: Cli, cleanup: &mut Cleanup) -> anyhow::Result<i32> {
         xkb_variant: cli.xkb_variant.clone(),
         xkb_options: cli.xkb_options.clone(),
         max_fps: cli.max_fps,
+        isolate,
     };
     if cli.desktop == Some(Desktop::Gnome) {
         cleanup.gnome_runtime = Some(gnome::prepare(&mut launch, &gnome_opts)?);

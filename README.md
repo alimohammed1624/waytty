@@ -38,7 +38,7 @@ GNOME (overview, search, foot, a click, a resize, quit):
 | [ssh-02-desktop](docs/screenshots/ssh-02-desktop.png), [ssh-03-typing](docs/screenshots/ssh-03-typing.png), [ssh-04-root-menu](docs/screenshots/ssh-04-root-menu.png), [ssh-07-resized](docs/screenshots/ssh-07-resized.png) | the same flow from a second verification run at 1600×1000 |
 | [desktop-sway](docs/screenshots/desktop-sway.png) | `waytty --desktop sway --isolate`: two foot windows, sway's bar |
 | [desktop-kde](docs/screenshots/desktop-kde.png) | `waytty --desktop kde --isolate`: Plasma 6.7 with its panel and foot |
-| [desktop-gnome](docs/screenshots/desktop-gnome.png) | `waytty --desktop gnome --isolate`: GNOME Shell 51's overview after Super, with foot showing a command's output |
+| [desktop-gnome](docs/screenshots/desktop-gnome.png) | `waytty --desktop gnome` (isolated by default): GNOME Shell 51's overview after Super, with foot showing a command's output |
 
 ## Install
 
@@ -90,7 +90,7 @@ stdout and stderr go to the log file, never to your terminal.
 | `labwc` | `labwc` | Stacking wlroots compositor. Right-click the desktop for its menu. |
 | `sway` | `sway` | Tiling wlroots compositor; uses your sway config. |
 | `kde` | `dbus-run-session -- startplasma-wayland` | KDE Plasma 6 (tested with 6.7). KWin picks its QPainter renderer by itself. |
-| `gnome` | `dbus-run-session` with `pipewire`, `wireplumber` and `gnome-shell --headless` | GNOME Shell, viewed through its remote-desktop API rather than nested. Always isolated. See [GNOME](#gnome). |
+| `gnome` | `dbus-run-session` with `pipewire`, `wireplumber` and `gnome-shell --headless` | GNOME Shell, viewed through its remote-desktop API rather than nested. Isolated unless `--no-isolate`. See [GNOME](#gnome). |
 
 For `kde`, Plasma normally hands the session to the systemd user manager,
 which over SSH is usually missing or shared with the machine's own session.
@@ -139,15 +139,26 @@ GNOME takes a few seconds to start; waytty shows "starting GNOME..." until
 the first frame. The GNOME cursor is not drawn into the frames: your
 terminal's own mouse pointer is the cursor, so it moves without a round trip.
 
-**Protecting your real session.** GNOME always runs with `--isolate`'s
-private XDG directories, because a second GNOME Shell on your real config
-would share dconf, GNOME Online Accounts, Evolution and Tracker data with
-your desktop. On top of that:
+**Protecting your real session.** GNOME runs isolated by default, with
+`--isolate`'s private XDG directories, because a second GNOME Shell on your
+real config shares dconf, GNOME Online Accounts, Evolution, Tracker and
+keyring data with your desktop.
+
+`--no-isolate` opts out: the nested GNOME then uses your real XDG dirs, so
+you get your own extensions, wallpaper, keymap and settings, and anything
+the nested session changes (settings, the Alt+F2 history, recent files, file
+metadata) lands in your real profile, written concurrently with your own
+session if one is running. The protections below still apply in both modes.
+(For the other desktops nothing changes: they are isolated only with
+`--isolate`, and `--isolate` and `--no-isolate` can't be combined.)
 
 * A private dconf profile (`~/.local/state/waytty/gnome-dconf/`) puts a
-  compiled waytty database below the isolated user database. It disables
-  and locks the lock screen, screen blanking, idle, the suspend/power-button
-  actions, log out and user switching. Super+L doesn't lock.
+  compiled waytty database below the user database (the isolated one, or
+  your real one with `--no-isolate`). It disables and locks the lock screen,
+  screen blanking, idle, the suspend/power-button actions, log out and user
+  switching, so the nested session can neither use nor change them. Super+L
+  doesn't lock. When isolated it also sets defaults you may change: the
+  keymap from `--xkb-*`, no animations and no welcome dialog.
 * logind: with `XDG_SESSION_ID` unset, GNOME Shell asks logind for "its"
   session, and a process outside any session (an SSH command, or anything
   under the systemd user manager) gets the user's *graphical* session. The
@@ -157,9 +168,11 @@ your desktop. On top of that:
   logind session at all (it logs one "Could not get proxy for session"
   error and carries on).
 * Power off, restart and suspend in the nested shell go through
-  gnome-session, which isn't running, so they are unavailable. WirePlumber
-  runs with its ALSA, Bluetooth and camera monitors disabled, so the nested
-  session has no sound and never touches the machine's devices.
+  gnome-session, which isn't running, so they are unavailable. PipeWire and
+  WirePlumber always run with waytty's own config and state dirs
+  (`~/.local/state/waytty/gnome-pipewire/`), never your audio setup, and
+  WirePlumber's ALSA, Bluetooth and camera monitors are disabled, so the
+  nested session has no sound and never touches the machine's devices.
 * GDM: GNOME Shell always calls GDM's `RegisterSession` and
   `RegisterDisplay` on the system bus (there is no option to skip them). In
   testing both returned without error, GDM's journal had no entries for
@@ -178,8 +191,8 @@ and removes the dir.
 `--isolate` gives the nested session its own `XDG_CONFIG_HOME`,
 `XDG_DATA_HOME`, `XDG_STATE_HOME` and `XDG_CACHE_HOME` under
 `~/.local/state/waytty/isolate/<name>/` (`<name>` is the preset, or the
-command's name). It is opt-in, except for `--desktop gnome`, which always
-uses it. Use it to try a desktop without letting it
+command's name). It is opt-in, except for `--desktop gnome`, which uses it
+unless you pass `--no-isolate` (see [GNOME](#gnome)). Use it to try a desktop without letting it
 rewrite your real configuration, Plasma in particular. The directories persist
 between runs, so settings made inside the isolated desktop are kept. Put a
 config there to customise it, e.g. `isolate/sway/config/sway/config`.
@@ -211,7 +224,8 @@ are handled by kitty first and never reach waytty.
 | `--zlib-level N` | `1` | zlib level for pixel data (0–9) |
 | `--xkb-layout`, `--xkb-variant`, `--xkb-options` | `us` | Keymap presented to clients, or GNOME's input source (see Caveats) |
 | `--desktop labwc\|sway\|kde\|gnome` | – | Run a desktop preset instead of a command (see Desktops) |
-| `--isolate` | off | Private XDG config/data/state/cache dirs for the session (always on for GNOME) |
+| `--isolate` | off (on for GNOME) | Private XDG config/data/state/cache dirs for the session |
+| `--no-isolate` | off | Run `--desktop gnome` with your real XDG dirs (see [GNOME](#gnome)) |
 | `--log FILE` | `$XDG_RUNTIME_DIR/waytty-<pid>.log` | Log for waytty, its stderr and the child's output; created with mode 0600 and never through a symlink |
 | `--probe-timeout MS` | `3000` | How long to wait for the terminal's answers at startup |
 | `--no-wlr-env` | off | Don't set the `WLR_*` defaults for the child |
@@ -408,8 +422,8 @@ from before the run. Error exits (`waytty -- nonexistent-cmd`,
 (SIGSTOP on kitty) during heavy output, a missing `XDG_RUNTIME_DIR` and
 `WAYLAND_DEBUG=1` all left the terminal clean as well.
 
-`--desktop gnome --isolate` (GNOME Shell 51.0, PipeWire 1.6.8, WirePlumber
-0.5.17) was checked on the same stack, at 1280×720: Super opens the overview,
+`--desktop gnome` (GNOME Shell 51.0, PipeWire 1.6.8, WirePlumber 0.5.17) was
+checked on the same stack, at 1280×720: Super opens the overview,
 typing `foot` and Enter launches foot, a command with quotes, `$((...))`,
 pipes and capitals typed into it runs, a click maximizes foot, `kitten @
 resize-os-window` resizes the virtual monitor (1264×680 to 960×544 and
@@ -419,6 +433,14 @@ process left (checked by `XDG_RUNTIME_DIR` in every process's environment),
 the runtime dir and its FUSE mounts gone, and `stty` back to `icanon echo`.
 The real session's logind `LockedHint` stayed `no` throughout. A labwc run
 on the same build confirmed the Smithay path still works.
+
+`--no-isolate` was
+checked by reading gnome-shell's `/proc/<pid>/environ` (no `XDG_*_HOME`
+overrides; `XDG_SESSION_ID=waytty-no-session` still set) and seeing the
+real profile's dock and wallpaper. `lock-enabled` read `false` and was not
+writable inside it. A `dconf dump /` of the real profile before and after
+that run differed only by the Alt+F2 command typed in the test
+(`org.gnome.shell command-history`).
 
 Unit tests cover the encoder and chunker, the GNOME tile diff and dconf
 keyfile, the terminal input parser (including the legacy-mode ESC handling),
