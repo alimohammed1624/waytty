@@ -62,6 +62,8 @@ use smithay::{
 use crate::state::{ClientState, State};
 
 struct ReconfiguredAfterMap(std::cell::Cell<bool>);
+/// The window's last logged size, to log when it follows a resize.
+struct LoggedSize(std::cell::Cell<(i32, i32)>);
 
 impl State {
     fn window_for_surface(&self, surface: &WlSurface) -> Option<Window> {
@@ -106,6 +108,8 @@ impl State {
     /// The output changed size: reconfigure every toplevel.
     pub fn reconfigure_all(&mut self) {
         let windows: Vec<Window> = self.space.elements().cloned().collect();
+        let size = self.output_size();
+        tracing::info!(windows = windows.len(), "configuring windows to {}x{}", size.w, size.h);
         for w in windows {
             let t = w.toplevel().unwrap().clone();
             self.apply_fill_policy(&t);
@@ -198,7 +202,7 @@ impl CompositorHandler for State {
 
     fn commit(&mut self, surface: &WlSurface) {
         on_commit_buffer_handler::<Self>(surface);
-        self.core.term.needs_redraw = true;
+        self.core.term.note_commit();
         if tracing::enabled!(tracing::Level::TRACE) {
             smithay::backend::renderer::utils::with_renderer_surface_state(surface, |s| {
                 tracing::trace!(
@@ -235,6 +239,13 @@ impl CompositorHandler for State {
                 window.toplevel().unwrap().send_configure();
             } else {
                 self.reconfigure_after_map(&window);
+                // Log size changes, so a window that doesn't follow a resize shows up in the log.
+                let size = window.geometry().size;
+                let logged = window.user_data().get_or_insert(|| LoggedSize(std::cell::Cell::new((0, 0))));
+                if size.w > 0 && logged.0.get() != (size.w, size.h) {
+                    logged.0.set((size.w, size.h));
+                    tracing::info!("window is {}x{}", size.w, size.h);
+                }
             }
         }
 
@@ -263,6 +274,9 @@ impl DmabufHandler for State {
     }
 
     fn dmabuf_imported(&mut self, _global: &DmabufGlobal, dmabuf: Dmabuf, notifier: ImportNotifier) {
+        if crate::profile::on() {
+            crate::profile::dmabuf_info(&dmabuf);
+        }
         // Map it now so an unusable buffer fails at creation, not at render.
         match self.renderer.import_dmabuf(&dmabuf, None) {
             Ok(_) => {

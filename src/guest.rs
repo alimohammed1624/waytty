@@ -116,12 +116,19 @@ pub fn tick<G: Guest>(g: &mut G) {
 
 /// The terminal size changed (in pixels).
 pub fn apply_resize<G: Guest>(g: &mut G, w: u32, h: u32) {
-    if w == 0 || h == 0 || (w, h) == g.core().term.size {
+    if w == 0 || h == 0 || (w, h) == g.core().term.term_px {
         return;
     }
-    tracing::info!("output resized to {w}x{h}");
-    g.core().term.resized((w, h));
-    g.resized(w, h);
+    let term = &mut g.core().term;
+    let old = term.size;
+    term.resized((w, h));
+    let (ow, oh) = term.size;
+    if (ow, oh) == old {
+        // Same output size (rounding at a scale): only re-place the image.
+        return;
+    }
+    tracing::info!("output resized to {ow}x{oh} (terminal {w}x{h})");
+    g.resized(ow, oh);
 }
 
 fn on_sigwinch<G: Guest>(g: &mut G) {
@@ -233,6 +240,7 @@ pub fn run<G: Guest>(mut event_loop: EventLoop<'static, G>, g: &mut G, signals: 
     g.core().child_pid = Some(pgid);
     tty::CHILD_PGID.store(pgid, Ordering::Relaxed);
     tracing::info!(pid = pgid, "spawned {name}");
+    crate::profile::mark("child_spawned");
     g.started();
 
     g.core().term.kick_writer();

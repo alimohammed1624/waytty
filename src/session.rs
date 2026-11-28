@@ -76,6 +76,30 @@ pub const KDE_STARTKDERC: &str = "[General][$i]\nsystemdBoot=false\n";
 /// the whole home directory again for the nested session.
 pub const KDE_BALOOFILERC: &str = "[Basic Settings]\nIndexing-Enabled=false\n";
 
+/// Hides Plasma's polkit agent (`/etc/xdg/autostart`) in the nested
+/// session. Its password dialog would act on the real machine: polkit asks
+/// the agent of the nested session's logind session, which over SSH is the
+/// SSH login itself, and every wrong or mistyped password counts towards
+/// pam_faillock's lockout of the user's account. Without an agent, actions
+/// that need a password are refused right away instead.
+pub const KDE_POLKIT_AGENT_HIDDEN: &str =
+    "[Desktop Entry]\nType=Application\nName=PolicyKit Authentication Agent\nHidden=true\n";
+
+/// A `kwin_wayland_wrapper` in front of the real one in PATH, adding
+/// `--no-lockscreen` (plasma_session starts the wrapper with fixed
+/// arguments). The nested KWin's screen locker ignores XDG_SESSION_ID: it
+/// asks logind for the "auto" session, which is the SSH login, or the user's
+/// real graphical session when waytty runs outside any session. It then
+/// locks the nested desktop whenever that session is locked (at once, if it
+/// already is), sets that session's LockedHint itself, and its unlock
+/// prompt checks the user's password through PAM, where every wrong or
+/// mistyped password counts towards pam_faillock's lockout of the account.
+/// A desktop inside a terminal needs no lock screen.
+fn kde_kwin_wrapper(real: &Path) -> String {
+    let quoted = real.to_string_lossy().replace('\'', "'\\''");
+    format!("#!/bin/sh\n# Written by waytty: the nested Plasma runs without a lock screen.\nexec '{quoted}' \"$@\" --no-lockscreen\n")
+}
+
 /// Logind rejects this session id. With XDG_SESSION_ID unset, a desktop
 /// asks logind for "its" session, which for a process outside any session
 /// (an SSH command, anything under the systemd user manager) is the user's
@@ -228,10 +252,27 @@ pub fn launch(desktop: Option<Desktop>, command: &[OsString], isolate: bool) -> 
             private_dir(&dir)?;
             std::fs::write(dir.join("startkderc"), KDE_STARTKDERC).context("writing startkderc")?;
             std::fs::write(dir.join("baloofilerc"), KDE_BALOOFILERC).context("writing baloofilerc")?;
+            // An entry here shadows the one in /etc/xdg/autostart (the user's
+            // own autostart dir, used with --no-isolate, still comes first).
+            private_dir(&dir.join("autostart"))?;
+            std::fs::write(dir.join("autostart/polkit-kde-authentication-agent-1.desktop"), KDE_POLKIT_AGENT_HIDDEN)
+                .context("writing the autostart override")?;
             let mut dirs = dir.into_os_string();
             dirs.push(":");
             dirs.push(std::env::var_os("XDG_CONFIG_DIRS").unwrap_or_else(|| "/etc/xdg".into()));
             env.push(("XDG_CONFIG_DIRS".into(), dirs));
+            if let Some(real) = find_in_path(OsStr::new("kwin_wayland_wrapper")) {
+                use std::os::unix::fs::PermissionsExt;
+                let bin = state_dir()?.join("kde-bin");
+                private_dir(&bin)?;
+                let wrapper = bin.join("kwin_wayland_wrapper");
+                std::fs::write(&wrapper, kde_kwin_wrapper(&real)).context("writing the kwin_wayland_wrapper wrapper")?;
+                std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700))?;
+                let mut path = bin.into_os_string();
+                path.push(":");
+                path.push(std::env::var_os("PATH").unwrap_or_default());
+                env.push(("PATH".into(), path));
+            }
             vec!["dbus-run-session".into(), "--".into(), "startplasma-wayland".into()]
         }
     };
@@ -481,5 +522,17 @@ pub fn terminate_session(pgid: i32, grace: Duration) {
             return;
         }
         std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[cfg(test)]
+mod kde_wrapper_tests {
+    use super::kde_kwin_wrapper;
+
+    #[test]
+    fn wrapper_quotes_the_path_and_adds_no_lockscreen() {
+        let s = kde_kwin_wrapper(std::path::Path::new("/opt/it's/kwin_wayland_wrapper"));
+        assert!(s.starts_with("#!/bin/sh\n"));
+        assert!(s.contains("exec '/opt/it'\\''s/kwin_wayland_wrapper' \"$@\" --no-lockscreen\n"));
     }
 }

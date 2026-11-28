@@ -1,5 +1,5 @@
 //! Updating on start. A release build asks GitHub for the latest release
-//! (at most once an hour, with a 2 s limit), and if it is newer, downloads
+//! (at most once an hour, with a 1 s limit), and if it is newer, downloads
 //! it, checks its sha256, replaces its own binary (a rename in the same
 //! directory, so it is atomic) and re-executes itself with the same
 //! arguments. Every failure is silent apart from a note in the log: an
@@ -27,8 +27,9 @@ use crate::session;
 
 const REPO_URL: &str = "https://github.com/alimohammed1624/waytty";
 const INSTALL_CMD: &str = "curl -fsSL https://raw.githubusercontent.com/alimohammed1624/waytty/main/install.sh | sh";
-/// Limit for the version check, in seconds.
-const CHECK_TIMEOUT: u32 = 2;
+/// Limit for the version check, in seconds. It blocks startup (at most
+/// once an hour); answers usually take 0.15-0.5 s.
+const CHECK_TIMEOUT: u32 = 1;
 /// Limit for each download, in seconds.
 const DOWNLOAD_TIMEOUT: u32 = 60;
 /// How long a check result is reused, in seconds.

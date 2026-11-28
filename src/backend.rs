@@ -3,16 +3,25 @@
 //! where frames come from; a [`Guest`](crate::guest::Guest) renders them and
 //! hands them over with [`TermBackend::submit_frame`].
 //!
+//! Damage: the backend keeps a copy of what the terminal shows and diffs the
+//! guest's damaged rectangles against it in 32 px tiles, so only tiles that
+//! really changed are sent (KWin with OpenGL damages the whole output on
+//! every frame, even for one typed character).
+//!
 //! Frame pacing: a frame is "in flight" from the moment its bytes are queued
 //! until the terminal answers the tagged ack query we append after it (a
 //! kitty graphics query whose image id carries a per-frame sequence number;
-//! the terminal echoes the id back). Tagging means an ack that arrives after
-//! we gave up waiting is recognized as stale instead of being credited to a
-//! later frame. While a frame is in flight, nothing new is rendered; the
-//! guest keeps accumulating damage and sends it as one update when the ack
-//! arrives. The guest is told when a frame is on screen (`frame_done`), so
-//! clients draw no faster than the terminal (and the link) can display.
+//! the terminal echoes the id back, in order). Tagging means an ack that
+//! arrives after we gave up waiting is recognized as stale instead of being
+//! credited to a later frame. Up to `max_in_flight` frames may be in flight
+//! while they total less than `MAX_UNACKED_BYTES`, so small updates overlap
+//! the round trip while big ones wait for the terminal; meanwhile the guest
+//! keeps accumulating damage and sends it as one update. The guest is told
+//! when it may draw on (`frame_done`): at once while there is room for
+//! another frame, else when an ack makes room, so clients draw no faster
+//! than the terminal (and the link) can display.
 
+use std::collections::VecDeque;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::time::{Duration, Instant};
 
@@ -20,15 +29,20 @@ use smithay::reexports::calloop::RegistrationToken;
 
 use crate::kitty::{self, Rect};
 use crate::parser::Parser;
+use crate::profile;
 use crate::tty::Tty;
 use crate::writer::Writer;
 
 /// Give up waiting for a frame ack this long after the frame was fully written.
 const ACK_TIMEOUT: Duration = Duration::from_secs(3);
+/// Start another frame while earlier ones are unacknowledged only while
+/// fewer than this many bytes are in flight: small updates (typing, the
+/// pointer) overlap with the round trip, big ones wait for the terminal.
+const MAX_UNACKED_BYTES: usize = 256 * 1024;
 /// Image ids of frame-ack queries: this base plus a 16-bit sequence number.
 pub const ACK_ID_BASE: u32 = 0x7a7a_0000;
-/// Max damage rectangles per frame.
-const MAX_RECTS: usize = 12;
+/// Max damage rectangles per frame (after tile diffing).
+const MAX_RECTS: usize = 48;
 
 #[derive(Default, Debug, Clone, Copy)]
 pub struct Stats {
@@ -36,6 +50,16 @@ pub struct Stats {
     pub full_frames: u64,
     pub frame_bytes: u64,
     pub last_frame_bytes: usize,
+}
+
+/// A frame on its way to the terminal.
+struct Flight {
+    /// Its ack query's image id.
+    id: u32,
+    bytes: usize,
+    /// When its last byte was written.
+    written_at: Option<Instant>,
+    prof: Option<profile::Frame>,
 }
 
 pub struct TermBackend {
@@ -50,8 +74,13 @@ pub struct TermBackend {
     /// Waiting for a `CSI 16 t` reply to compute the size from cells.
     pub awaiting_cell_size: bool,
 
-    /// Terminal size in pixels.
+    /// Output size in pixels: the terminal's, times `scale`.
     pub size: (u32, u32),
+    /// The terminal's text area in pixels.
+    pub term_px: (u32, u32),
+    /// Output pixels per terminal pixel (at most 1); the terminal scales the
+    /// image up to fill its window.
+    pub scale: f64,
     pub max_fps: u32,
     pub zlib_level: u32,
     pub image_id: u32,
@@ -63,22 +92,33 @@ pub struct TermBackend {
 
     /// The guest has something new to show.
     pub needs_redraw: bool,
-    /// Ack id of the frame in flight, if any.
-    in_flight: Option<u32>,
+    /// Frames queued or written but not yet acknowledged, oldest first.
+    flights: VecDeque<Flight>,
+    /// How many frames may be unacknowledged at once.
+    pub max_in_flight: usize,
+    /// Clients were already told to draw on after the newest frame.
+    released: bool,
     ack_seq: u16,
-    /// When the in-flight frame finished writing.
-    written_at: Option<Instant>,
     last_frame: Instant,
     frame_done_due: bool,
     pointer_shape: &'static str,
     /// `pointer_shape` changed and hasn't been sent yet.
     pointer_shape_dirty: bool,
     rgb: Vec<u8>,
+    /// What the terminal shows: the last frame sent, to diff the next one
+    /// against. Guests often report more damage than really changed (KWin
+    /// with OpenGL damages the whole output every frame).
+    shown: Vec<u32>,
     pub stats: Stats,
+    /// WAYTTY_PROFILE: the frame being gathered, and the one in flight.
+    prof: profile::Frame,
+    /// WAYTTY_PROFILE: input events waiting to show up on screen.
+    prof_inputs: Vec<profile::Pending>,
 }
 
 impl TermBackend {
-    pub fn new(tty: Tty, size: (u32, u32), max_fps: u32, zlib_level: u32, kitty_kbd: bool) -> anyhow::Result<Self> {
+    pub fn new(tty: Tty, term_px: (u32, u32), scale: f64, max_fps: u32, zlib_level: u32, kitty_kbd: bool) -> anyhow::Result<Self> {
+        let size = scaled(term_px, scale);
         let out: OwnedFd = tty.output.try_clone()?;
         Ok(TermBackend {
             writer: Writer::new(out),
@@ -90,21 +130,27 @@ impl TermBackend {
             kitty_kbd,
             awaiting_cell_size: false,
             size,
+            term_px,
+            scale,
             max_fps: max_fps.max(1),
             zlib_level,
             image_id: 0x5754_0000 | (std::process::id() & 0xffff),
             image_size: None,
             full_pending: true,
             needs_redraw: true,
-            in_flight: None,
+            flights: VecDeque::new(),
+            max_in_flight: 2,
+            released: true,
             ack_seq: 0,
-            written_at: None,
             last_frame: Instant::now() - Duration::from_secs(1),
             frame_done_due: false,
             pointer_shape: "default",
             pointer_shape_dirty: false,
             rgb: Vec::new(),
+            shown: Vec::new(),
             stats: Stats::default(),
+            prof: profile::Frame::default(),
+            prof_inputs: Vec::new(),
         })
     }
 
@@ -116,28 +162,53 @@ impl TermBackend {
         Duration::from_secs(1) / self.max_fps
     }
 
-    /// The terminal answered an ack query. Only the reply for the frame in
-    /// flight counts; late replies for frames we gave up on are ignored.
+    /// The terminal answered an ack query. It answers in order, so this
+    /// acknowledges every earlier frame too; replies for frames we gave up
+    /// on are ignored.
     pub fn ack(&mut self, id: u32) {
-        if self.in_flight == Some(id) {
-            self.in_flight = None;
-            self.written_at = None;
+        let Some(pos) = self.flights.iter().position(|f| f.id == id) else {
+            tracing::debug!(id, "ignoring stale frame ack");
+            return;
+        };
+        let now = Instant::now();
+        for f in self.flights.drain(..=pos) {
+            if let Some(p) = f.prof {
+                profile::mark_once(&profile::FIRST_ACKED, "first_frame_acked");
+                p.log(Some(now));
+            }
+        }
+        self.release();
+    }
+
+    /// Let the guest's clients draw the next frame, once per frame.
+    fn release(&mut self) {
+        if !self.released {
+            self.released = true;
             self.frame_done_due = true;
-        } else {
-            tracing::debug!(id, expected = ?self.in_flight, "ignoring stale frame ack");
         }
     }
 
-    /// Stop waiting for an ack that is long overdue.
+    fn unacked_bytes(&self) -> usize {
+        self.flights.iter().map(|f| f.bytes).sum()
+    }
+
+    /// Room for another frame in flight.
+    fn has_room(&self) -> bool {
+        self.flights.is_empty() || (self.flights.len() < self.max_in_flight && self.unacked_bytes() < MAX_UNACKED_BYTES)
+    }
+
+    /// Stop waiting for acks that are long overdue.
     pub fn check_ack_timeout(&mut self, now: Instant) {
-        if self.in_flight.is_some()
-            && let Some(at) = self.written_at
+        if let Some(at) = self.flights.front().and_then(|f| f.written_at)
             && now.duration_since(at) > ACK_TIMEOUT
         {
             tracing::warn!("no frame ack from terminal after {ACK_TIMEOUT:?}; continuing");
-            self.in_flight = None;
-            self.written_at = None;
-            self.frame_done_due = true;
+            for f in self.flights.drain(..) {
+                if let Some(p) = f.prof {
+                    p.log(None);
+                }
+            }
+            self.release();
         }
     }
 
@@ -146,16 +217,16 @@ impl TermBackend {
         std::mem::take(&mut self.frame_done_due)
     }
 
-    /// Nothing in flight, nothing queued, and the frame interval has passed.
+    /// Room in flight, nothing queued, and the frame interval has passed.
     pub fn ready(&self, now: Instant) -> bool {
-        self.in_flight.is_none() && self.writer.pending() == 0 && now >= self.last_frame + self.frame_interval()
+        self.has_room() && self.writer.pending() == 0 && now >= self.last_frame + self.frame_interval()
     }
 
     /// At shutdown: if the last frame's ack query reached the terminal, wait
     /// briefly for its reply, so it isn't left in the input queue to be read
     /// by the shell after we exit.
     pub fn drain_ack(&mut self, timeout: Duration) {
-        let Some(id) = self.in_flight else { return };
+        let Some(id) = self.flights.back().map(|f| f.id) else { return };
         let fd = self.tty.input.as_raw_fd();
         let deadline = Instant::now() + timeout;
         let mut buf = [0u8; 4096];
@@ -200,10 +271,21 @@ impl TermBackend {
 
     /// Try to flush now; if blocked, make sure the writable source is enabled.
     pub fn kick_writer(&mut self) {
-        match self.writer.flush() {
+        let r = self.writer.flush();
+        if let Some(f) = self.flights.back_mut().and_then(|f| f.prof.as_mut()) {
+            let (w, a) = self.writer.take_counters();
+            f.writes += w;
+            f.eagain += a;
+        }
+        match r {
             Ok(crate::writer::Flush::Done) => {
-                if self.in_flight.is_some() && self.written_at.is_none() {
-                    self.written_at = Some(Instant::now());
+                let now = Instant::now();
+                for f in self.flights.iter_mut().filter(|f| f.written_at.is_none()) {
+                    f.written_at = Some(now);
+                    if let Some(p) = f.prof.as_mut() {
+                        p.flushed = Some(now);
+                        profile::mark_once(&profile::FIRST_FLUSHED, "first_frame_flushed");
+                    }
                 }
             }
             Ok(crate::writer::Flush::Blocked) => {}
@@ -212,8 +294,9 @@ impl TermBackend {
     }
 
     /// The terminal changed size; the next frame is sent whole.
-    pub fn resized(&mut self, size: (u32, u32)) {
-        self.size = size;
+    pub fn resized(&mut self, term_px: (u32, u32)) {
+        self.term_px = term_px;
+        self.size = scaled(term_px, self.scale);
         self.full_pending = true;
         self.needs_redraw = true;
     }
@@ -228,13 +311,12 @@ impl TermBackend {
         if self.pointer_shape_dirty && self.writer.pending() == 0 {
             min(Duration::ZERO);
         }
-        if self.in_flight.is_some() {
-            if let Some(at) = self.written_at {
-                min((at + ACK_TIMEOUT).saturating_duration_since(Instant::now()));
-            }
-        } else if self.frame_done_due {
+        if let Some(at) = self.flights.front().and_then(|f| f.written_at) {
+            min((at + ACK_TIMEOUT).saturating_duration_since(Instant::now()));
+        }
+        if self.frame_done_due {
             min(Duration::ZERO);
-        } else if self.needs_redraw && self.writer.pending() == 0 {
+        } else if self.needs_redraw && self.writer.pending() == 0 && self.has_room() {
             // (While the writer is busy, its writable source wakes us.)
             min((self.last_frame + self.frame_interval()).saturating_duration_since(Instant::now()));
         }
@@ -245,6 +327,46 @@ impl TermBackend {
     pub fn begin_frame(&mut self) {
         self.needs_redraw = false;
         self.last_frame = Instant::now();
+        if profile::on() {
+            self.prof.begin = Some(self.last_frame);
+            profile::take_encoder();
+        }
+    }
+
+    /// The guest has new content (a client commit, a stream frame).
+    pub fn note_commit(&mut self) {
+        self.needs_redraw = true;
+        if !profile::on() {
+            return;
+        }
+        profile::mark_once(&profile::FIRST_COMMIT, "first_commit");
+        let now = Instant::now();
+        self.prof.commits += 1;
+        self.prof.dirty_since.get_or_insert(now);
+        for p in &mut self.prof_inputs {
+            p.commit.get_or_insert(now);
+        }
+    }
+
+    /// An input event was read (WAYTTY_PROFILE: measure until it's on screen).
+    pub fn note_input(&mut self, kind: &'static str) {
+        if !profile::on() {
+            return;
+        }
+        let now = Instant::now();
+        // Inputs that never caused a commit (a modifier, a motion over
+        // nothing) are forgotten after a while.
+        self.prof_inputs.retain(|p| p.commit.is_some() || now.duration_since(p.at) < Duration::from_secs(2));
+        // Keep the first of a burst of the same kind: that's the one waiting longest.
+        if !self.prof_inputs.iter().any(|p| p.kind == kind && p.commit.is_none()) {
+            self.prof_inputs.push(profile::Pending { kind, at: now, commit: None });
+        }
+    }
+
+    /// Time the guest spent rendering (compositing, buffer reads).
+    pub fn note_render(&mut self, d: Duration, direct: bool) {
+        self.prof.render += d;
+        self.prof.direct = direct;
     }
 
     /// Queue a frame: `pixels` is an XRGB8888 image of `size` with a row
@@ -272,8 +394,15 @@ impl TermBackend {
         if !full && damage.is_empty() {
             // Nothing visible changed; let the guest continue right away.
             self.frame_done_due = true;
+            if profile::on() {
+                self.prof.commits = 0;
+                self.prof.dirty_since = None;
+                self.prof.render = Duration::ZERO;
+            }
             return false;
         }
+        let prof = profile::on();
+        let damage_px: u64 = if prof { damage.iter().map(|r| r.area()).sum() } else { 0 };
 
         let mut segs: Vec<Vec<u8>> = Vec::new();
         segs.push(b"\x1b[?2026h".to_vec());
@@ -283,19 +412,47 @@ impl TermBackend {
                 segs.push(kitty::delete(self.image_id));
             }
             segs.push(b"\x1b[2J\x1b[H".to_vec());
-            kitty::xrgb_to_rgb(pixels, stride_px, Rect::new(0, 0, w, h), &mut self.rgb);
-            let z = kitty::zlib(&self.rgb, self.zlib_level);
-            kitty::transmit_and_place(self.image_id, w, h, &z, &mut segs);
+            self.shown.clear();
+            for row in 0..h as usize {
+                self.shown.extend_from_slice(&pixels[row * stride_px..row * stride_px + w as usize]);
+            }
+            profile::time(profile::CONVERT, || kitty::xrgb_to_rgb(pixels, stride_px, Rect::new(0, 0, w, h), &mut self.rgb));
+            let z = profile::time(profile::ZLIB, || kitty::zlib(&self.rgb, self.zlib_level));
+            // Scaled down: stretch the image over the whole text area.
+            let cells = (self.size != self.term_px).then(|| {
+                let ws = self.tty.winsize();
+                (ws.cols as u32, ws.rows as u32)
+            });
+            kitty::transmit_and_place(self.image_id, w, h, cells.filter(|c| c.0 > 0 && c.1 > 0), &z, &mut segs);
             self.full_pending = false;
             self.image_size = Some(size);
             self.stats.full_frames += 1;
             rects = 1;
         } else {
-            let merged = kitty::merge_rects(damage, MAX_RECTS);
-            rects = merged.len();
-            for r in merged {
-                kitty::encode_patches(self.image_id, pixels, stride_px, r, self.zlib_level, &mut self.rgb, &mut segs);
+            let t = prof.then(Instant::now);
+            let mut changed = Vec::new();
+            for r in damage {
+                kitty::diff_tiles(&mut self.shown, w as usize, pixels, stride_px, r, &mut changed);
             }
+            let merged = coalesce(changed);
+            if let Some(t) = t {
+                profile::add(profile::DIFF, t.elapsed());
+            }
+            if merged.is_empty() {
+                // Damaged, but nothing actually changed.
+                self.frame_done_due = true;
+                if prof {
+                    self.prof.commits = 0;
+                    self.prof.dirty_since = None;
+                    self.prof.render = Duration::ZERO;
+                }
+                return false;
+            }
+            rects = merged.len();
+            if prof {
+                self.prof.sent_px = merged.iter().map(|r| r.area()).sum();
+            }
+            kitty::encode_rects(self.image_id, pixels, stride_px, &merged, self.zlib_level, &mut segs);
         }
         segs.push(b"\x1b[?2026l".to_vec());
         self.ack_seq = self.ack_seq.wrapping_add(1);
@@ -316,10 +473,104 @@ impl TermBackend {
             }
         }
 
+        let mut prof_frame = None;
+        if prof {
+            let now = Instant::now();
+            let mut f = std::mem::take(&mut self.prof);
+            f.seq = self.stats.frames;
+            f.full = full;
+            f.out_px = w as u64 * h as u64;
+            f.damage_px = if full { f.out_px } else { damage_px };
+            if full {
+                f.sent_px = f.out_px;
+            }
+            f.enc = profile::take_encoder();
+            f.bytes = bytes;
+            f.cmds = segs.len();
+            f.submitted = Some(now);
+            let begin = f.begin.unwrap_or(now);
+            let (shown, waiting): (Vec<_>, Vec<_>) =
+                self.prof_inputs.drain(..).partition(|p| p.commit.is_some_and(|c| c <= begin));
+            f.inputs = shown;
+            self.prof_inputs = waiting;
+            self.writer.take_counters();
+            prof_frame = Some(f);
+            profile::mark_once(&profile::FIRST_QUEUED, "first_frame_queued");
+        }
         self.writer.extend(segs);
-        self.in_flight = Some(ack_id);
-        self.written_at = None;
+        self.flights.push_back(Flight { id: ack_id, bytes, written_at: None, prof: prof_frame });
+        // With room for another frame, clients may draw on right away.
+        self.released = false;
+        if self.has_room() {
+            self.release();
+        }
         self.kick_writer();
         true
+    }
+}
+
+/// The output size for a terminal of `px` pixels at `scale`.
+pub fn scaled(px: (u32, u32), scale: f64) -> (u32, u32) {
+    if scale >= 1.0 {
+        return px;
+    }
+    let f = |v: u32| ((v as f64 * scale).round() as u32).max(1);
+    (f(px.0), f(px.1))
+}
+
+impl TermBackend {
+    /// A terminal pixel position in output pixels.
+    pub fn to_output(&self, x: i32, y: i32) -> (i32, i32) {
+        if self.size == self.term_px {
+            return (x, y);
+        }
+        let f = |v: i32, out: u32, term: u32| (v as f64 * out as f64 / term.max(1) as f64).floor() as i32;
+        (f(x, self.size.0, self.term_px.0), f(y, self.size.1, self.term_px.1))
+    }
+}
+
+/// Turn the changed tiles of a frame into a modest number of rectangles.
+fn coalesce(tiles: Vec<Rect>) -> Vec<Rect> {
+    let mut rects = kitty::merge_columns(tiles);
+    if rects.len() > 64 {
+        // Many scattered changes: send whole rows of tiles instead.
+        let mut rows: Vec<Rect> = Vec::new();
+        rects.sort_by_key(|r| (r.y, r.x));
+        for r in rects {
+            match rows.last_mut() {
+                Some(l) if l.y == r.y && l.h == r.h => *l = l.union(&r),
+                _ => rows.push(r),
+            }
+        }
+        rects = kitty::merge_columns(rows);
+    }
+    kitty::merge_rects(rects, MAX_RECTS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scaling() {
+        assert_eq!(scaled((1264, 680), 1.0), (1264, 680));
+        assert_eq!(scaled((1264, 680), 0.5), (632, 340));
+        assert_eq!(scaled((3, 1), 0.25), (1, 1));
+    }
+
+    #[test]
+    fn coalescing_keeps_changed_tiles_covered() {
+        // A column of tiles merges; scattered tiles stay apart.
+        let tiles = vec![Rect::new(0, 0, 32, 32), Rect::new(0, 32, 32, 32), Rect::new(640, 320, 32, 32)];
+        let r = coalesce(tiles);
+        assert_eq!(r.len(), 2);
+        assert!(r.contains(&Rect::new(0, 0, 32, 64)));
+        // Many scattered tiles: whole rows, at most MAX_RECTS rectangles.
+        let many: Vec<Rect> = (0..200).map(|i| Rect::new((i % 20) * 64, (i / 20) * 64, 32, 32)).collect();
+        let r = coalesce(many.clone());
+        assert!(r.len() <= MAX_RECTS);
+        for t in many {
+            assert!(r.iter().any(|c| c.x <= t.x && c.y <= t.y && c.x + c.w >= t.x + t.w && c.y + c.h >= t.y + t.h));
+        }
     }
 }

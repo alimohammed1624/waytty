@@ -2,6 +2,7 @@
 
 mod backend;
 mod compositor;
+mod direct;
 mod gnome;
 mod guest;
 mod handlers;
@@ -10,6 +11,8 @@ mod keymap;
 mod kitty;
 mod parser;
 mod pick;
+mod profile;
+mod readback;
 mod session;
 mod state;
 mod tty;
@@ -97,8 +100,19 @@ struct Cli {
     graphics: GraphicsMode,
 
     /// Upper bound on frames per second sent to the terminal.
-    #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u32).range(1..=240))]
+    #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u32).range(1..=240))]
     max_fps: u32,
+
+    /// Render the desktop at this fraction of the terminal's pixel size
+    /// (0.25-1); the terminal scales it up to fill the window. Fewer pixels
+    /// to read, compress and send: try 0.5 for a big window on a slow link.
+    #[arg(long, default_value_t = 1.0, value_parser = parse_scale)]
+    scale: f64,
+
+    /// Frames that may be on their way to the terminal at once (1 waits for
+    /// each frame's acknowledgement before starting the next).
+    #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u32).range(1..=8))]
+    frames_in_flight: u32,
 
     /// zlib compression level for pixel data (0-9; 1 is fast and usually best).
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(0..=9))]
@@ -135,9 +149,11 @@ struct Cli {
 }
 
 fn main() {
+    profile::init();
     let cli = Cli::parse();
     // Before the terminal is touched; re-executes on success.
     let update_note = update::maybe_update(cli.no_update);
+    profile::mark("update_check");
     let mut cleanup = Cleanup::default();
     let code = match run(cli, update_note, &mut cleanup) {
         Ok(code) => {
@@ -218,6 +234,13 @@ fn parse_kwin_version(s: &str) -> Option<(u32, u32)> {
     Some((it.next()??, it.next()??))
 }
 
+fn parse_scale(s: &str) -> Result<f64, String> {
+    match s.parse::<f64>() {
+        Ok(v) if (0.25..=1.0).contains(&v) => Ok(v),
+        _ => Err("expected a number from 0.25 to 1".into()),
+    }
+}
+
 /// Directories to remove on exit.
 #[derive(Default)]
 struct Cleanup {
@@ -270,6 +293,7 @@ fn run(cli: Cli, update_note: Option<String>, cleanup: &mut Cleanup) -> anyhow::
         .with_ansi(false)
         .with_writer(std::sync::Mutex::new(log_file))
         .init();
+    profile::log_ready();
     if let Some(d) = &cleanup.private_runtime {
         tracing::info!("XDG_RUNTIME_DIR was not set; using private {}", d.display());
     }
@@ -317,7 +341,9 @@ fn run(cli: Cli, update_note: Option<String>, cleanup: &mut Cleanup) -> anyhow::
 
     // Live capability probe. Never trust environment variables alone: over
     // SSH, TERM and friends say little about the terminal on the other end.
+    profile::mark("session_prepared");
     let probe = tty.probe(Duration::from_millis(cli.probe_timeout))?;
+    profile::mark("terminal_probe");
     tracing::info!(?probe, "terminal probe");
     if cli.graphics == GraphicsMode::Auto && !probe.graphics {
         tty::restore_terminal();
@@ -348,7 +374,11 @@ fn run(cli: Cli, update_note: Option<String>, cleanup: &mut Cleanup) -> anyhow::
     if !kitty_kbd {
         tracing::warn!("terminal lacks the kitty keyboard protocol; using legacy key input");
     }
-    let mut term = TermBackend::new(tty, (w, h), cli.max_fps, cli.zlib_level, kitty_kbd)?;
+    let mut term = TermBackend::new(tty, (w, h), cli.scale, cli.max_fps, cli.zlib_level, kitty_kbd)?;
+    if term.size != (w, h) {
+        tracing::info!("output is {}x{} (--scale {})", term.size.0, term.size.1, cli.scale);
+    }
+    term.max_in_flight = cli.frames_in_flight as usize;
     let setup = term.tty.setup_modes(kitty_kbd, term.image_id);
     term.writer.push(setup);
 
@@ -366,7 +396,13 @@ fn run(cli: Cli, update_note: Option<String>, cleanup: &mut Cleanup) -> anyhow::
         repeat_delay: 600,
         // Repeat comes from the terminal's own key-repeat events.
         repeat_rate: 0,
-        dmabuf_device: if desktop == Some(Desktop::Kde) { kde_render_node() } else { None },
+        // WAYTTY_DMABUF=1 offers it to any session, 0 to none (for testing).
+        dmabuf_device: match std::env::var("WAYTTY_DMABUF").as_deref() {
+            Ok("1") => state::find_render_node().map(|(_, dev)| dev),
+            Ok("0") => None,
+            _ if desktop == Some(Desktop::Kde) => kde_render_node(),
+            _ => None,
+        },
     };
     let mut state = State::new(display, event_loop.handle(), event_loop.get_signal(), term, &opts)?;
     tracing::info!("listening on WAYLAND_DISPLAY={}", state.socket_name.to_string_lossy());

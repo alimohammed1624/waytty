@@ -44,7 +44,7 @@ use zbus::zvariant::{OwnedObjectPath, Value as DValue};
 use crate::backend::TermBackend;
 use crate::guest::{self, Core, Guest};
 use crate::keymap::evdev;
-use crate::kitty::Rect;
+use crate::kitty::{self, Rect};
 use crate::parser::{MouseAction, MouseButton, ScrollDir};
 use crate::session::{self, Launch};
 
@@ -60,8 +60,6 @@ const SC_STREAM: &str = "org.gnome.Mutter.ScreenCast.Stream";
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(90);
 /// Coalesce terminal resizes before resizing the virtual monitor.
 const RESIZE_DELAY: Duration = Duration::from_millis(250);
-/// Tile size for diffing frames.
-const TILE: u32 = 32;
 /// File descriptor through which the child reports its D-Bus address.
 const ADDR_FD: RawFd = 3;
 
@@ -78,7 +76,22 @@ while [ ! -S "$XDG_RUNTIME_DIR/pipewire-0" ] && [ $i -lt 100 ]; do sleep 0.05; i
 pw wireplumber
 printf '%s\n' "$DBUS_SESSION_BUS_ADDRESS" >&3
 exec 3>&-
-exec gnome-shell --headless --wayland --no-x11
+exec gnome-shell --headless --wayland --no-x11 --mode=waytty
+"#;
+
+/// GNOME Shell's session mode for the nested shell: the normal user mode
+/// minus the polkit agent and the network agent. A polkit password dialog in
+/// the nested shell acts on the real machine (polkit asks the agent of the
+/// nested shell's logind session, the SSH login), and every wrong password
+/// counts towards pam_faillock's lockout of the account; without an agent,
+/// actions that need a password are refused right away. The network agent
+/// would store Wi-Fi secrets in the machine's system-wide connections.
+/// Found through XDG_DATA_DIRS as `gnome-shell/modes/waytty.json`; if it
+/// weren't, GNOME Shell would fall back to the normal user mode.
+const SESSION_MODE: &str = r#"{
+    "parentMode": "user",
+    "components": ["keyring", "autorunManager", "automountManager"]
+}
 "#;
 
 pub struct Options {
@@ -227,7 +240,16 @@ fn configure(launch: &mut Launch, opts: &Options, rt: &Path) -> anyhow::Result<(
     let profile = dir.join("profile");
     std::fs::write(&profile, format!("user-db:user\nfile-db:{}\n", db.display())).context("writing dconf profile")?;
 
+    let data = session::state_dir()?.join("gnome-data");
+    let modes = data.join("gnome-shell/modes");
+    session::private_dir(&modes)?;
+    std::fs::write(modes.join("waytty.json"), SESSION_MODE).context("writing the GNOME Shell session mode")?;
+    let mut data_dirs = data.into_os_string();
+    data_dirs.push(":");
+    data_dirs.push(std::env::var_os("XDG_DATA_DIRS").unwrap_or_else(|| "/usr/local/share:/usr/share".into()));
+
     for (k, v) in [
+        ("XDG_DATA_DIRS", data_dirs.as_os_str()),
         ("XDG_RUNTIME_DIR", rt.as_os_str()),
         ("WAYTTY_PW_HOME", pw_home.as_os_str()),
         ("DCONF_PROFILE", profile.as_os_str()),
@@ -354,6 +376,8 @@ struct Frames {
     error: Option<String>,
     received: u64,
     with_damage_meta: u64,
+    /// WAYTTY_PROFILE: time spent diffing since the last frame.
+    diff_time: std::time::Duration,
 }
 
 impl Frames {
@@ -364,45 +388,6 @@ impl Frames {
             self.buf = vec![0; w as usize * h as usize];
             self.damage.clear();
         }
-    }
-}
-
-/// Copy the parts of `area` that differ between `src` and `dst`, tile by
-/// tile, and add them to `out` (adjacent changed tiles in a row of tiles
-/// become one rectangle).
-fn diff_copy(dst: &mut [u32], dst_stride: usize, src: &[u32], src_stride: usize, area: Rect, out: &mut Vec<Rect>) {
-    let (x_end, y_end) = (area.x + area.w, area.y + area.h);
-    let mut ty = area.y;
-    while ty < y_end {
-        let th = TILE.min(y_end - ty);
-        let mut run: Option<(u32, u32)> = None;
-        let mut tx = area.x;
-        while tx < x_end {
-            let tw = TILE.min(x_end - tx);
-            let (x0, x1) = (tx as usize, (tx + tw) as usize);
-            let row = |y: u32, stride: usize| y as usize * stride;
-            let changed =
-                (ty..ty + th).any(|y| src[row(y, src_stride) + x0..row(y, src_stride) + x1] != dst[row(y, dst_stride) + x0..row(y, dst_stride) + x1]);
-            if changed {
-                for y in ty..ty + th {
-                    let (s, d) = (row(y, src_stride), row(y, dst_stride));
-                    dst[d + x0..d + x1].copy_from_slice(&src[s + x0..s + x1]);
-                }
-                run = match run {
-                    Some((a, b)) if b == tx => Some((a, tx + tw)),
-                    Some((a, b)) => {
-                        out.push(Rect::new(a, ty, b - a, th));
-                        Some((tx, tx + tw))
-                    }
-                    None => Some((tx, tx + tw)),
-                };
-            }
-            tx += tw;
-        }
-        if let Some((a, b)) = run {
-            out.push(Rect::new(a, ty, b - a, th));
-        }
-        ty += th;
     }
 }
 
@@ -474,8 +459,12 @@ unsafe fn take_buffer(raw: *mut pw::sys::pw_buffer, f: &mut Frames) {
         }
         f.received += 1;
         let before = f.damage.len();
+        let t = crate::profile::on().then(std::time::Instant::now);
         for a in areas {
-            diff_copy(&mut f.buf, w as usize, src, src_stride, a, &mut f.damage);
+            kitty::diff_tiles(&mut f.buf, w as usize, src, src_stride, a, &mut f.damage);
+        }
+        if let Some(t) = t {
+            f.diff_time += t.elapsed();
         }
         if f.damage.len() > before {
             f.fresh = true;
@@ -709,7 +698,7 @@ impl Gnome {
         }
         let mut f = self.frames.borrow_mut();
         if std::mem::take(&mut f.fresh) {
-            self.core.term.needs_redraw = true;
+            self.core.term.note_commit();
         }
         if f.received > 0 && !self.pointer_moved_out && self.remote.is_some() {
             drop(f);
@@ -810,6 +799,7 @@ impl Guest for Gnome {
             return;
         }
         self.core.term.begin_frame();
+        crate::profile::add(crate::profile::DIFF, std::mem::take(&mut f.diff_time));
         let damage = std::mem::take(&mut f.damage);
         let size = f.size;
         self.core.term.submit_frame(&f.buf, size.0 as usize, size, damage);
@@ -956,40 +946,6 @@ pub fn run(term: TermBackend, signals: Signals, mut child: Command, opts: &Optio
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn diff_copy_finds_changed_tiles() {
-        let (w, h) = (100u32, 70u32);
-        let mut dst = vec![0u32; (w * h) as usize];
-        let mut src = dst.clone();
-        // Change one pixel in tile (1,0) and one in tile (2,0): one run.
-        src[40] = 1;
-        src[70] = 2;
-        // And one in the last, partial row of tiles.
-        src[(69 * w + 99) as usize] = 3;
-        let mut out = Vec::new();
-        diff_copy(&mut dst, w as usize, &src, w as usize, Rect::new(0, 0, w, h), &mut out);
-        assert_eq!(dst, src);
-        assert_eq!(out, vec![Rect::new(32, 0, 64, 32), Rect::new(96, 64, 4, 6)]);
-        // Nothing changes the second time.
-        out.clear();
-        diff_copy(&mut dst, w as usize, &src, w as usize, Rect::new(0, 0, w, h), &mut out);
-        assert!(out.is_empty());
-    }
-
-    #[test]
-    fn diff_copy_respects_area_and_stride() {
-        let mut dst = vec![0u32; 50 * 50];
-        let src_stride = 64;
-        let mut src = vec![0u32; src_stride * 50];
-        src[10 * src_stride + 10] = 7; // inside the area
-        src[45 * src_stride + 45] = 9; // outside it
-        let mut out = Vec::new();
-        diff_copy(&mut dst, 50, &src, src_stride, Rect::new(5, 5, 20, 20), &mut out);
-        assert_eq!(out, vec![Rect::new(5, 5, 20, 20)]);
-        assert_eq!(dst[10 * 50 + 10], 7);
-        assert_eq!(dst[45 * 50 + 45], 0);
-    }
 
     #[test]
     fn keyfile_layout() {

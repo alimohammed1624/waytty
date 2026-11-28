@@ -15,6 +15,9 @@ pub struct Writer {
     offset: usize,
     queued: usize,
     pub total_written: u64,
+    /// write() calls and EAGAINs since `take_counters`.
+    writes: u64,
+    eagain: u64,
 }
 
 pub enum Flush {
@@ -26,7 +29,7 @@ pub enum Flush {
 
 impl Writer {
     pub fn new(fd: OwnedFd) -> Self {
-        Writer { fd, queue: VecDeque::new(), offset: 0, queued: 0, total_written: 0 }
+        Writer { fd, queue: VecDeque::new(), offset: 0, queued: 0, total_written: 0, writes: 0, eagain: 0 }
     }
 
     pub fn push(&mut self, seg: Vec<u8>) {
@@ -48,6 +51,11 @@ impl Writer {
         self.queued - self.offset
     }
 
+    /// (write calls, EAGAINs) since the last call.
+    pub fn take_counters(&mut self) -> (u64, u64) {
+        (std::mem::take(&mut self.writes), std::mem::take(&mut self.eagain))
+    }
+
     /// Write as much as the terminal accepts without blocking.
     pub fn flush(&mut self) -> io::Result<Flush> {
         let r = self.flush_inner();
@@ -63,10 +71,14 @@ impl Writer {
                 }
             let buf = &front[self.offset..];
             let n = unsafe { libc::write(self.fd.as_raw_fd(), buf.as_ptr().cast(), buf.len()) };
+            self.writes += 1;
             if n < 0 {
                 let err = io::Error::last_os_error();
                 match err.kind() {
-                    io::ErrorKind::WouldBlock => return Ok(Flush::Blocked),
+                    io::ErrorKind::WouldBlock => {
+                        self.eagain += 1;
+                        return Ok(Flush::Blocked);
+                    }
                     io::ErrorKind::Interrupted => continue,
                     _ => return Err(err),
                 }

@@ -87,7 +87,8 @@ pub fn apc_chunked(control: &str, payload: &[u8], out: &mut Vec<Vec<u8>>) {
         seg.push(b';');
         let start = seg.len();
         seg.resize(start + raw.len().div_ceil(3) * 4, 0);
-        let written = B64.encode_slice(raw, &mut seg[start..]).expect("sized buffer");
+        let written =
+            crate::profile::time(crate::profile::B64, || B64.encode_slice(raw, &mut seg[start..]).expect("sized buffer"));
         seg.truncate(start + written);
         seg.extend_from_slice(b"\x1b\\");
         out.push(seg);
@@ -96,8 +97,13 @@ pub fn apc_chunked(control: &str, payload: &[u8], out: &mut Vec<Vec<u8>>) {
 
 /// Transmit a full RGB frame as image `id` and place it at the cursor
 /// without moving the cursor.
-pub fn transmit_and_place(id: u32, w: u32, h: u32, rgb_z: &[u8], out: &mut Vec<Vec<u8>>) {
-    let control = format!("a=T,i={id},p=1,f=24,s={w},v={h},o=z,q=2,C=1");
+/// With `cells` (columns, rows), the placement is stretched over that many
+/// cells instead of showing the image at its own pixel size.
+pub fn transmit_and_place(id: u32, w: u32, h: u32, cells: Option<(u32, u32)>, rgb_z: &[u8], out: &mut Vec<Vec<u8>>) {
+    let mut control = format!("a=T,i={id},p=1,f=24,s={w},v={h},o=z,q=2,C=1");
+    if let Some((c, r)) = cells {
+        control.push_str(&format!(",c={c},r={r}"));
+    }
     apc_chunked(&control, rgb_z, out);
 }
 
@@ -124,8 +130,8 @@ pub fn encode_patches(
     if r.w == 0 || r.h == 0 {
         return 0;
     }
-    xrgb_to_rgb(pixels, stride_px, r, scratch);
-    let z = zlib(scratch, level);
+    crate::profile::time(crate::profile::CONVERT, || xrgb_to_rgb(pixels, stride_px, r, scratch));
+    let z = crate::profile::time(crate::profile::ZLIB, || zlib(scratch, level));
     if z.len() <= RAW_PER_CHUNK || r.area() == 1 {
         patch(id, r, &z, out);
         return 1;
@@ -151,6 +157,126 @@ pub fn encode_patches(
         }
     }
     n
+}
+
+/// Tile size for diffing frames.
+pub const TILE: u32 = 32;
+
+/// Copy the parts of `area` that differ between `src` and `dst`, tile by
+/// tile, and add them to `out` (adjacent changed tiles in a row of tiles
+/// become one rectangle).
+pub fn diff_tiles(dst: &mut [u32], dst_stride: usize, src: &[u32], src_stride: usize, area: Rect, out: &mut Vec<Rect>) {
+    let (x_end, y_end) = (area.x + area.w, area.y + area.h);
+    let mut ty = area.y;
+    while ty < y_end {
+        let th = TILE.min(y_end - ty);
+        let mut run: Option<(u32, u32)> = None;
+        let mut tx = area.x;
+        while tx < x_end {
+            let tw = TILE.min(x_end - tx);
+            let (x0, x1) = (tx as usize, (tx + tw) as usize);
+            let row = |y: u32, stride: usize| y as usize * stride;
+            let changed = (ty..ty + th)
+                .any(|y| src[row(y, src_stride) + x0..row(y, src_stride) + x1] != dst[row(y, dst_stride) + x0..row(y, dst_stride) + x1]);
+            if changed {
+                for y in ty..ty + th {
+                    let (s, d) = (row(y, src_stride), row(y, dst_stride));
+                    dst[d + x0..d + x1].copy_from_slice(&src[s + x0..s + x1]);
+                }
+                run = match run {
+                    Some((a, b)) if b == tx => Some((a, tx + tw)),
+                    Some((a, b)) => {
+                        out.push(Rect::new(a, ty, b - a, th));
+                        Some((tx, tx + tw))
+                    }
+                    None => Some((tx, tx + tw)),
+                };
+            }
+            tx += tw;
+        }
+        if let Some((a, b)) = run {
+            out.push(Rect::new(a, ty, b - a, th));
+        }
+        ty += th;
+    }
+}
+
+/// Join rectangles that sit exactly on top of each other with the same
+/// horizontal extent (as rows of changed tiles often do). Cheap, and it
+/// never adds pixels.
+pub fn merge_columns(mut rects: Vec<Rect>) -> Vec<Rect> {
+    rects.sort_by_key(|r| (r.x, r.w, r.y));
+    let mut out: Vec<Rect> = Vec::with_capacity(rects.len());
+    for r in rects {
+        match out.last_mut() {
+            Some(l) if l.x == r.x && l.w == r.w && l.y + l.h == r.y => l.h += r.h,
+            _ => out.push(r),
+        }
+    }
+    out
+}
+
+/// Encode rectangles of an XRGB8888 buffer as frame edits (see
+/// [`encode_patches`]), using several threads when there is a lot to do.
+/// The output is the same as encoding the rectangles in order on one thread.
+pub fn encode_rects(id: u32, pixels: &[u32], stride_px: usize, rects: &[Rect], level: u32, out: &mut Vec<Vec<u8>>) {
+    /// Below this many pixels a single thread is faster.
+    const PARALLEL_MIN_PX: u64 = 128 * 1024;
+    /// Stripe height when splitting work between threads.
+    const STRIPE_PX: u64 = 64 * 1024;
+    let total: u64 = rects.iter().map(|r| r.area()).sum();
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
+    if total < PARALLEL_MIN_PX || threads < 2 {
+        let mut scratch = Vec::new();
+        for &r in rects {
+            encode_patches(id, pixels, stride_px, r, level, &mut scratch, out);
+        }
+        return;
+    }
+    // Cut every rectangle into horizontal stripes of about STRIPE_PX pixels:
+    // independent jobs whose outputs are concatenated in order.
+    let mut jobs: Vec<Rect> = Vec::new();
+    for &r in rects {
+        let rows = (STRIPE_PX / r.w.max(1) as u64).max(1) as u32;
+        let mut y = r.y;
+        while y < r.y + r.h {
+            let h = rows.min(r.y + r.h - y);
+            jobs.push(Rect::new(r.x, y, r.w, h));
+            y += h;
+        }
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let profiling = crate::profile::on();
+    let slots: Vec<std::sync::Mutex<Option<Vec<Vec<u8>>>>> = (0..jobs.len()).map(|_| std::sync::Mutex::new(None)).collect();
+    let sums = std::thread::scope(|s| {
+        let workers: Vec<_> = (0..threads.min(jobs.len()))
+            .map(|_| {
+                s.spawn(|| {
+                    let mut scratch = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(&r) = jobs.get(i) else { break };
+                        let mut segs = Vec::new();
+                        encode_patches(id, pixels, stride_px, r, level, &mut scratch, &mut segs);
+                        *slots[i].lock().unwrap() = Some(segs);
+                    }
+                    if profiling { crate::profile::take_encoder() } else { [0; 4] }
+                })
+            })
+            .collect();
+        workers.into_iter().map(|w| w.join().expect("encoder thread")).collect::<Vec<_>>()
+    });
+    for slot in slots {
+        out.extend(slot.into_inner().unwrap().unwrap_or_default());
+    }
+    if profiling {
+        // Report CPU time summed over threads, scaled to wall time per thread.
+        let n = sums.len().max(1) as u64;
+        for slot in 0..4 {
+            let total: u64 = sums.iter().map(|v| v[slot]).sum();
+            crate::profile::add(slot, std::time::Duration::from_nanos(total / n));
+        }
+    }
 }
 
 /// Delete image `id` and free its data.
@@ -350,6 +476,75 @@ mod tests {
         let n = encode_patches(1, &pixels, 400, Rect::new(0, 0, 400, 300), 1, &mut Vec::new(), &mut out);
         assert_eq!(n, 1);
         decode_patch(&out[0]);
+    }
+
+    #[test]
+    fn diff_tiles_finds_changed_tiles() {
+        let (w, h) = (100u32, 70u32);
+        let mut dst = vec![0u32; (w * h) as usize];
+        let mut src = dst.clone();
+        // Change one pixel in tile (1,0) and one in tile (2,0): one run.
+        src[40] = 1;
+        src[70] = 2;
+        // And one in the last, partial row of tiles.
+        src[(69 * w + 99) as usize] = 3;
+        let mut out = Vec::new();
+        diff_tiles(&mut dst, w as usize, &src, w as usize, Rect::new(0, 0, w, h), &mut out);
+        assert_eq!(dst, src);
+        assert_eq!(out, vec![Rect::new(32, 0, 64, 32), Rect::new(96, 64, 4, 6)]);
+        // Nothing changes the second time.
+        out.clear();
+        diff_tiles(&mut dst, w as usize, &src, w as usize, Rect::new(0, 0, w, h), &mut out);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn diff_tiles_respects_area_and_stride() {
+        let mut dst = vec![0u32; 50 * 50];
+        let src_stride = 64;
+        let mut src = vec![0u32; src_stride * 50];
+        src[10 * src_stride + 10] = 7; // inside the area
+        src[45 * src_stride + 45] = 9; // outside it
+        let mut out = Vec::new();
+        diff_tiles(&mut dst, 50, &src, src_stride, Rect::new(5, 5, 20, 20), &mut out);
+        assert_eq!(out, vec![Rect::new(5, 5, 20, 20)]);
+        assert_eq!(dst[10 * 50 + 10], 7);
+        assert_eq!(dst[45 * 50 + 45], 0);
+    }
+
+    #[test]
+    fn columns_merge_without_extra_pixels() {
+        let r = merge_columns(vec![Rect::new(0, 32, 64, 32), Rect::new(0, 0, 64, 32), Rect::new(64, 0, 32, 32), Rect::new(0, 96, 64, 32)]);
+        assert_eq!(r, vec![Rect::new(0, 0, 64, 64), Rect::new(0, 96, 64, 32), Rect::new(64, 0, 32, 32)]);
+    }
+
+    #[test]
+    fn parallel_encoding_matches_serial() {
+        let (w, h) = (700u32, 500u32);
+        let mut seed = 0x9e3779b9u32;
+        let pixels: Vec<u32> = (0..w * h)
+            .map(|i| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                if i % 7 == 0 { seed & 0xffffff } else { 0x203040 }
+            })
+            .collect();
+        let rects = [Rect::new(0, 0, 700, 300), Rect::new(10, 320, 600, 170)];
+        let mut serial = Vec::new();
+        let mut scratch = Vec::new();
+        for &r in &rects {
+            let rows = (64 * 1024 / r.w as u64).max(1) as u32;
+            let mut y = r.y;
+            while y < r.y + r.h {
+                let hh = rows.min(r.y + r.h - y);
+                encode_patches(3, &pixels, w as usize, Rect::new(r.x, y, r.w, hh), 1, &mut scratch, &mut serial);
+                y += hh;
+            }
+        }
+        let mut par = Vec::new();
+        encode_rects(3, &pixels, w as usize, &rects, 1, &mut par);
+        assert_eq!(par, serial);
     }
 
     #[test]

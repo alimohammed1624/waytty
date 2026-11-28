@@ -214,6 +214,21 @@ placed in front of `XDG_CONFIG_DIRS`, so your own `~/.config` is not changed;
 `[$i]` locks it so a `systemdBoot` in your own `startkderc` can't override it.
 The same directory holds a `baloofilerc` default that turns file indexing
 off, so Baloo doesn't index your whole home again for the nested session.
+
+The nested Plasma has **no lock screen and no polkit agent**, isolated or
+not. KWin's screen locker ignores waytty's logind detachment (see
+[GNOME](#gnome)): it follows the SSH login's session, or your real graphical
+session when waytty runs outside any session, so the nested desktop came up
+locked whenever that session was locked, and set that session's lock state
+itself. Its unlock prompt and Plasma's polkit dialogs (the network applet asks
+for one at startup) check your password through PAM on the real machine,
+where mistyped passwords count towards `pam_faillock`'s lockout of your
+account. So waytty starts KWin with `--no-lockscreen` (through a
+`kwin_wayland_wrapper` shim in `~/.local/state/waytty/kde-bin/`, put first in
+the session's `PATH`, because `plasma_session` starts KWin with fixed
+arguments), and `kde-xdg/autostart/` hides the polkit agent's autostart
+entry. Actions that need a password are then refused at once.
+
 KWin needs three globals from its host, which waytty provides:
 `wp_single_pixel_buffer_manager_v1`, keyboard shortcuts inhibit (always
 granted) and `xdg_toplevel_icon`.
@@ -223,14 +238,17 @@ only with OpenGL, and only if the host offers `linux-dmabuf` naming a GPU
 render node; otherwise it quits ("The used windowing system requires
 compositing") and the screen stays black. So for `kde` with KWin 6.8+, waytty
 offers `linux-dmabuf` with linear buffers on the first `/dev/dri/renderD*`
-node you can open, and reads KWin's frames with the CPU. KWin 6.7 and older
+node you can open, and reads KWin's frames with the CPU (straight from the
+buffer, with streaming loads; see [How it works](#how-it-works)). KWin 6.7
+and older
 keep their software renderer and aren't offered dmabuf (offered it, KWin 6.7
 switches to OpenGL, which came out black on a virtio-gpu VM). Without a
 usable render node (a VM without a GPU, say), KWin 6.8+ can't run nested;
 the log says so.
 
-Plasma is heavy for this transport: KWin repaints the whole output on most
-updates, so expect 0.5–1 MB per frame on a 1264×680 output.
+KWin repaints (and with OpenGL, reports as damaged) the whole output on most
+updates. waytty diffs every frame against what the terminal shows, so a typed
+character still costs about 1 KB, not the 0.6–1 MB of a full 1264×680 frame.
 
 **Plasma's Sleep, Restart and Shut Down act on the real machine**, like on a
 local login. On a remote box that is normally what you want; just know that
@@ -293,6 +311,13 @@ session if one is running. The protections below still apply in both modes.
   `XDG_SESSION_ID` to an id logind rejects (for every desktop, isolated or
   not), so the nested shell has no logind session at all (it logs one
   "Could not get proxy for session" error and carries on).
+* No polkit or network agent: GNOME Shell runs in a session mode of
+  waytty's (`--mode=waytty`, from `~/.local/state/waytty/gnome-data/`, put
+  first in `XDG_DATA_DIRS`): the user mode without those two components. A
+  polkit password dialog in the nested shell checks your password through
+  PAM on the real machine (mistypes count towards `pam_faillock`'s lockout),
+  and the network agent would store Wi-Fi secrets in the machine's
+  connections. Actions that need a password are refused at once.
 * Power off, restart and suspend in the nested shell go through
   gnome-session, which isn't running, so they are unavailable. PipeWire and
   WirePlumber always run with waytty's own config and state dirs
@@ -361,7 +386,7 @@ the default).
 
 On start, a release build of waytty checks GitHub for a newer release:
 at most once an hour (the answer is cached in
-`~/.local/state/waytty/update-check`), with a 2-second limit, and before it
+`~/.local/state/waytty/update-check`), with a 1-second limit, and before it
 touches the terminal. If there is one, it downloads the tarball for your
 machine, checks it against its `.sha256`, checks that the new binary runs,
 replaces its own binary (written next to it, then renamed over it) and
@@ -399,7 +424,9 @@ are handled by kitty first and never reach waytty.
 | Flag | Default | Meaning |
 | --- | --- | --- |
 | `--graphics auto\|kitty` | `auto` | `auto` probes the terminal and refuses to start without kitty graphics. `kitty` skips the check. |
-| `--max-fps N` | `30` | Upper bound on frames sent to the terminal |
+| `--max-fps N` | `60` | Upper bound on frames sent to the terminal |
+| `--frames-in-flight N` | `2` | Frames that may be on their way to the terminal at once (1 = wait for each frame's answer) |
+| `--scale F` | `1` | Render at this fraction (0.25–1) of the terminal's pixel size; the terminal scales the image up. Try `0.5` for a big window on a slow link |
 | `--zlib-level N` | `1` | zlib level for pixel data (0–9) |
 | `--xkb-layout`, `--xkb-variant`, `--xkb-options` | `us` | Keymap presented to clients, or GNOME's input source (see Caveats) |
 | `--desktop labwc\|sway\|kde\|gnome\|weston` | see [Install](#install) | Run a desktop preset instead of a command (see Desktops) |
@@ -412,6 +439,15 @@ are handled by kitty first and never reach waytty.
 
 Set `WAYTTY_LOG=debug` (a `tracing` filter) for per-frame logging. Key
 events are never logged with their contents.
+
+Set `WAYTTY_PROFILE=1` to log timings (target `waytty::profile`): startup
+phases (update check, terminal probe, child start, first commit, first frame
+queued, flushed and answered); for every frame the damaged, diffed and sent
+pixels, render (including buffer reads), diff, conversion, zlib and base64
+times, bytes, write calls and how often the terminal pushed back, and the
+flush and answer times; for key presses and pointer input, the time to the
+client's commit, to the frame being flushed and to the terminal's answer;
+and for each new client dmabuf its format, modifier and CPU read speed.
 
 If `XDG_RUNTIME_DIR` is unset (e.g. sshd without PAM), waytty creates a
 private 0700 directory in `/tmp` for its socket, removes it on exit, and puts
@@ -440,6 +476,15 @@ the default log in `~/.local/state/waytty/` instead.
   the other end.
 * **Rendering.** Smithay renders the window stack with Pixman into an
   offscreen XRGB buffer. Its damage tracker reports which rectangles changed.
+  When the whole output is one dmabuf window (a nested KWin 6.8+), waytty
+  skips Pixman and copies the damaged rectangles straight out of the buffer
+  with SSE4.1 streaming loads: GPU buffers are mapped write-combined, and
+  plain loads read them at about 46 MB/s on an AMD Strix Halo against
+  1.4 GB/s streamed.
+* **Diffing.** waytty keeps a copy of what the terminal shows and compares
+  every damaged rectangle with it in 32 px tiles; only tiles that really
+  changed are sent. KWin with OpenGL reports the whole output as damaged on
+  every frame, so without this a typed character cost a full frame.
 * **Encoding.** The first frame is sent once as an image (`a=T`) and placed at
   the top-left without moving the cursor. After that, only damaged rectangles
   are sent, as edits to that image's root frame (`a=f,r=1,X=1`). Pixels are
@@ -450,16 +495,22 @@ the default log in `~/.local/state/waytty/` instead.
     placement. So waytty sends every frame edit as one chunk of at most 4096
     base64 bytes, and splits larger rectangles into bands until each band fits.
     The full-frame `a=T` transmit is chunked normally.
+  * Large updates are compressed in horizontal stripes on several threads.
+  * With `--scale` below 1 the image is placed over the whole text area
+    (`c=`, `r=`), so the terminal scales it up.
 * **Backpressure.** waytty writes through its own non-blocking file
   description of `/dev/tty`. Each frame ends with a tiny kitty graphics query
-  whose image id carries a frame sequence number. Until the terminal echoes
-  that id back, nothing new is rendered, and damage keeps accumulating and
-  goes out as one update. If no answer arrives within 3 s, waytty moves on;
-  the tag means a late answer is recognised as stale instead of acking the
-  next frame. `wl_surface.frame` callbacks and
-  presentation-time feedback are released on that answer. At most one frame
-  is ever queued, input is read the whole time, and `--max-fps` caps the rate.
-  An idle desktop sends nothing at all.
+  whose image id carries a frame sequence number, which the terminal echoes
+  back once it has processed the frame. Up to `--frames-in-flight` frames
+  (default 2) may be unanswered at once, as long as they add up to less than
+  256 KB: small updates such as typing overlap the round trip, big ones wait
+  for the terminal. Meanwhile damage keeps accumulating and goes out as one
+  update. If no answer arrives within 3 s, waytty moves on; the tag means a
+  late answer is recognised as stale instead of acking a later frame.
+  `wl_surface.frame` callbacks and presentation-time feedback are released
+  when there is room for another frame. Input is read the whole time, and
+  `--max-fps` (default 60) caps the rate. An idle desktop sends nothing at
+  all.
 * **Input.** The terminal is in raw mode. waytty enables the kitty keyboard
   protocol (disambiguate, event types, alternate keys, all keys as escape
   codes), SGR-pixel mouse reporting (1016 + 1003 + 1006) and focus events
@@ -533,6 +584,22 @@ loopback, using the per-frame byte counts from `WAYTTY_LOG=debug`:
 | Fast scrolling `ls -la` output in a 420×235 px foot window | ≈ 46 KB per update, ≈ 11 updates/s, ≈ 500 KB/s |
 | The whole 31 s demo session (startup, typing, menus, two resizes) | 591 KB in 116 updates; median 877 B, p90 8.2 KB |
 | GNOME demo session, 1264×680 (overview, search, foot, typing, maximize, resize) | 411 KB in 40 updates, 10 KB on average; animations are off |
+
+0.1.4 against 0.1.3, measured with `WAYTTY_PROFILE=1` over SSH (loopback)
+from kitty 0.48.2 in a headless labwc, 1264×680 output. Typing is the time
+from waytty reading a key press to the terminal's answer for the frame that
+shows it (median); scrolling is a shell loop printing 100 lines/s into foot:
+
+| Desktop | Typing 0.1.3 → 0.1.4 | Scrolling 0.1.3 → 0.1.4 | Pointer motion 0.1.3 → 0.1.4 |
+| --- | --- | --- | --- |
+| KDE Plasma 6.7 | 740 ms → 22 ms (640 KB → 0.6 KB per update) | 3.5 → 45 updates/s | (KWin's cursor isn't in the frames) |
+| labwc | 20 ms → 21 ms | 9.9 → 51 updates/s | 18 → 33 updates/s, 40 → 21 ms |
+| GNOME 51 | 21 ms → 21 ms | 26 → 50 updates/s | (GNOME's cursor isn't in the frames) |
+
+On an AMD Strix Halo with Plasma 6.8 (KWin compositing with OpenGL into
+dmabufs), 0.1.3 took 670 ms per typed character: every frame was a full
+950 KB update, and Pixman read the write-combined GPU buffer at about
+46 MB/s.
 
 ## Caveats
 

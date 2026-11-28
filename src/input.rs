@@ -38,9 +38,20 @@ pub fn handle_term_event<G: Guest>(g: &mut G, ev: TermEvent) {
                 g.core().quit();
                 return;
             }
+            if kind == KeyKind::Press {
+                g.core().term.note_input("key");
+            }
             handle_key(g, code, base, m, kind, legacy);
         }
-        TermEvent::Mouse { action, x, y, mods: _ } => g.mouse(action, x, y),
+        TermEvent::Mouse { action, x, y, mods: _ } => {
+            g.core().term.note_input(match action {
+                MouseAction::Motion => "motion",
+                MouseAction::Scroll(_) => "scroll",
+                _ => "button",
+            });
+            let (x, y) = g.core().term.to_output(x, y);
+            g.mouse(action, x, y)
+        }
         TermEvent::FocusOut => release_all_keys(g),
         TermEvent::FocusIn => {}
         TermEvent::GraphicsReply { id, .. } if id & 0xffff_0000 == crate::backend::ACK_ID_BASE => {

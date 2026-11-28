@@ -9,6 +9,7 @@ use smithay::{
         renderer::{Bind, Offscreen, element::surface::WaylandSurfaceRenderElement, pixman::PixmanRenderer},
     },
     desktop::{
+        PopupManager,
         space::render_output,
         utils::{OutputPresentationFeedback, surface_presentation_feedback_flags_from_states},
     },
@@ -60,6 +61,29 @@ impl Guest for State {
             age = 0;
         }
 
+        let t_render = std::time::Instant::now();
+        if age == 0 {
+            self.direct.invalidate();
+        }
+        if self.dmabuf_global.is_some()
+            && let Some(damage) = self.render_direct(w, h)
+        {
+            self.core.term.note_render(t_render.elapsed(), true);
+            let mut feedback = OutputPresentationFeedback::new(&self.output);
+            for window in self.space.elements() {
+                window.take_presentation_feedback(&mut feedback, |_, _| Some(self.output.clone()), |_, _| {
+                    wp_presentation_feedback::Kind::empty()
+                });
+            }
+            self.submit(damage, feedback);
+            return;
+        }
+        if self.direct.is_active() {
+            // The framebuffer holds a direct readback: redraw it all.
+            self.direct.invalidate();
+            self.damage_tracker = Some(smithay::backend::renderer::damage::OutputDamageTracker::from_output(&self.output));
+            age = 0;
+        }
         let fb_img = self.fb.as_mut().unwrap();
         let tracker = self.damage_tracker.as_mut().unwrap();
         let mut target = match self.renderer.bind(fb_img) {
@@ -81,6 +105,7 @@ impl Guest for State {
             CLEAR_COLOR,
         );
         drop(target);
+        self.core.term.note_render(t_render.elapsed(), false);
         let result = match result {
             Ok(r) => r,
             Err(e) => {
@@ -114,23 +139,7 @@ impl Guest for State {
             );
         }
 
-        let fb_img = self.fb.as_ref().unwrap();
-        let stride_px = fb_img.stride() / 4;
-        let pixels: &[u32] = unsafe { std::slice::from_raw_parts(fb_img.data(), stride_px * fb_img.height()) };
-        if self.core.term.submit_frame(pixels, stride_px, (w, h), damage) {
-            if let Some(mut old) = self.pending_feedback.replace(feedback) {
-                old.discarded();
-            }
-        } else {
-            // Nothing visible changed; clients may continue right away.
-            let term = &self.core.term;
-            feedback.presented::<_, Monotonic>(
-                self.clock.now(),
-                Refresh::Fixed(term.frame_interval()),
-                self.present_seq,
-                wp_presentation_feedback::Kind::empty(),
-            );
-        }
+        self.submit(damage, feedback);
     }
 
     /// The previous frame is on screen: notify clients.
@@ -277,5 +286,49 @@ impl Guest for State {
         self.space.refresh();
         self.popups.cleanup();
         let _ = self.display_handle.flush_clients();
+    }
+}
+
+impl State {
+    /// Hand the framebuffer to the terminal backend.
+    fn submit(&mut self, damage: Vec<Rect>, mut feedback: OutputPresentationFeedback) {
+        let (w, h) = self.core.term.size;
+        let fb_img = self.fb.as_ref().unwrap();
+        let stride_px = fb_img.stride() / 4;
+        let pixels: &[u32] = unsafe { std::slice::from_raw_parts(fb_img.data(), stride_px * fb_img.height()) };
+        if self.core.term.submit_frame(pixels, stride_px, (w, h), damage) {
+            if let Some(mut old) = self.pending_feedback.replace(feedback) {
+                old.discarded();
+            }
+        } else {
+            // Nothing visible changed; clients may continue right away.
+            let term = &self.core.term;
+            feedback.presented::<_, Monotonic>(
+                self.clock.now(),
+                Refresh::Fixed(term.frame_interval()),
+                self.present_seq,
+                wp_presentation_feedback::Kind::empty(),
+            );
+        }
+    }
+
+    /// The output is exactly one window whose surface is a dmabuf the size
+    /// of the output, with nothing on top: read it without Pixman.
+    fn render_direct(&mut self, w: u32, h: u32) -> Option<Vec<Rect>> {
+        let mut windows = self.space.elements();
+        let window = windows.next()?;
+        if windows.next().is_some() || self.space.element_location(window)? != (0, 0).into() || window.geometry().loc != (0, 0).into() {
+            return None;
+        }
+        let surface = window.toplevel()?.wl_surface().clone();
+        if !smithay::wayland::compositor::get_children(&surface).is_empty()
+            || PopupManager::popups_for_surface(&surface).next().is_some()
+        {
+            return None;
+        }
+        let fb_img = self.fb.as_mut()?;
+        let stride_px = fb_img.stride() / 4;
+        let fb: &mut [u32] = unsafe { std::slice::from_raw_parts_mut(fb_img.data(), stride_px * fb_img.height()) };
+        self.direct.read(&surface, (w, h), fb, stride_px)
     }
 }

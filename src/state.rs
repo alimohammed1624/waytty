@@ -86,6 +86,8 @@ pub struct State {
     /// Presentation feedback for the frame in flight.
     pub pending_feedback: Option<OutputPresentationFeedback>,
     pub present_seq: u64,
+    /// Reads a fullscreen dmabuf client without Pixman (see `direct`).
+    pub direct: crate::direct::DirectReadback,
 }
 
 pub struct Options {
@@ -221,6 +223,7 @@ impl State {
             damage_tracker: None,
             pending_feedback: None,
             present_seq: 0,
+            direct: Default::default(),
         })
     }
 
