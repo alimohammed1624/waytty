@@ -1,0 +1,23 @@
+[package]
+name = "waytty"
+version = "0.1.0"
+edition = "2024"
+description = "A Wayland compositor whose output is a terminal, rendered with the kitty graphics protocol"
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+keywords = ["wayland", "compositor", "kitty", "terminal", "remote-desktop"]
+categories = ["command-line-utilities"]
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+calloop = { version = "0.14", features = ["signals"] }
+clap = { version = "4", features = ["derive"] }
+flate2 = "1"
+libc = "0.2"
+smithay = { version = "0.7.0", default-features = false, features = ["wayland_frontend", "desktop", "renderer_pixman"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+[profile.release]
+debug = 1
