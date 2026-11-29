@@ -352,7 +352,7 @@ pub fn run<G: Guest>(
     // The panic hook does the same if it finds CHILD_PGID still set.
     let killed = session::terminate_session(pgid, session::TEARDOWN_GRACE, true);
     tty::CHILD_PGID.store(0, Ordering::Relaxed);
-    session::unmount_if_watchdog_failed();
+    session::unmount_unless_confirmed();
     if killed > 0 {
         tracing::warn!(count = killed, "processes ignored SIGTERM; sent SIGKILL");
     }

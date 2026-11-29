@@ -1233,8 +1233,8 @@ impl Unmounted {
 /// FUSE ones are the user's to unmount); `clear_dir` never crosses them.
 /// The watchdog's job (see `watchdog`): the helpers it starts are in the
 /// session's cgroup and process group, so nothing outlives the session.
-/// waytty runs it only if the watchdog failed (see
-/// `unmount_if_watchdog_failed`). Call only once the rest of the session is
+/// waytty runs it too unless the watchdog said it unmounted everything (see
+/// `unmount_unless_confirmed`). Call only once the rest of the session is
 /// killed. Bounded: each helper gets `UNMOUNT_HELPER_LIMIT`, all of them
 /// `UNMOUNT_LIMIT`.
 fn unmount_fuse_under(dir: &Path) -> Unmounted {
@@ -1305,25 +1305,28 @@ fn log_name() -> &'static str {
 /// canonical (see `Launch::command`).
 static UNMOUNT_DIR: OnceLock<PathBuf> = OnceLock::new();
 
-/// Set by teardown when the watchdog was gone or stuck, so it neither
-/// unmounted nor will (see `stop_session`); the session is killed by then.
-static WATCHDOG_FAILED: AtomicBool = AtomicBool::new(false);
+/// Set by teardown when the watchdog answered that nothing is mounted in
+/// the session dir any more (see `LINK_UNMOUNT`); nothing else counts.
+static UNMOUNT_CONFIRMED: AtomicBool = AtomicBool::new(false);
 
-/// After `terminate_session`: if the watchdog failed (it was killed, or
-/// stopped and so unresponsive), unmount the session's FUSE filesystems
-/// here, as it would have: bounded the same way (see `unmount_fuse_under`),
-/// each helper killed at its deadline. Those helpers are waytty's, outside
-/// the session: one would outlive it only if waytty died meanwhile too.
-/// Allocates (the panic hook calls it after its teardown).
-pub fn unmount_if_watchdog_failed() {
-    if !WATCHDOG_FAILED.swap(false, Ordering::Relaxed) {
+/// After `terminate_session`, the session gone: unless the watchdog answered
+/// that it unmounted everything, look, and unmount the session's FUSE
+/// filesystems still there here, whatever became of the watchdog (killed,
+/// stopped, or gone during its last unmount: a panic never waits for its
+/// answer). Bounded the same way (see `unmount_fuse_under`), each helper
+/// killed at its deadline. Those helpers are waytty's, outside the session:
+/// one would outlive it only if waytty died meanwhile too (and then the
+/// next waytty unmounts, see `sweep_in`). Allocates (the panic hook calls it
+/// after its teardown).
+pub fn unmount_unless_confirmed() {
+    if UNMOUNT_CONFIRMED.swap(false, Ordering::Relaxed) {
         return;
     }
     let Some(dir) = UNMOUNT_DIR.get() else { return };
-    tracing::warn!(
-        "waytty's watchdog is gone or stuck; with the session killed, unmounting its FUSE filesystems in {} here",
-        dir.display()
-    );
+    if fuse_mounts_under(dir).is_some_and(|m| m.is_empty()) {
+        return;
+    }
+    tracing::warn!("with the session stopped, FUSE filesystems may still be mounted in {}; unmounting them here", dir.display());
     match unmount_fuse_under(dir) {
         Unmounted::All => tracing::info!("unmounted the session's FUSE filesystems"),
         r => tracing::warn!("unmounting the session's FUSE filesystems: {r:?}"),
@@ -1368,9 +1371,10 @@ const LINK_EXITED: u8 = b'x';
 /// `LINK_UNMOUNT_RESULT`, then one byte: what is left (`Unmounted`, as it
 /// looked again). The watchdog alone starts helpers, and it alone says
 /// whether the mounts are gone; unless that unmount left nothing, it tries
-/// again at the link's end of file. Only if it is gone or stuck (no answer)
-/// does waytty kill the session, the watchdog included, and unmount itself
-/// (`unmount_if_watchdog_failed`).
+/// again at the link's end of file. If it is gone or stuck (no answer),
+/// waytty kills the session, the watchdog included. Unless the answer was
+/// that nothing is left, waytty looks again once the session is gone, and
+/// unmounts what is left itself (`unmount_unless_confirmed`).
 const LINK_UNMOUNT: u8 = b'm';
 const LINK_UNMOUNT_RESULT: u8 = b'r';
 
@@ -1482,8 +1486,8 @@ impl Launch {
         let locks: Vec<i32> =
             [&SESSION_LOCK_FD, &RUNTIME_LOCK_FD].iter().map(|l| l.load(Ordering::Relaxed)).filter(|&fd| fd >= 0).collect();
         let lock_arg = locks.iter().map(i32::to_string).collect::<Vec<_>>().join(",");
-        // What waytty unmounts itself should the watchdog fail (see
-        // `unmount_if_watchdog_failed`).
+        // What waytty unmounts itself unless the watchdog says it did (see
+        // `unmount_unless_confirmed`).
         if let Some(dir) = self.runtime_dir.as_deref().and_then(|d| std::fs::canonicalize(d).ok()) {
             let _ = UNMOUNT_DIR.set(dir);
         }
@@ -2728,9 +2732,11 @@ fn request_unmount() -> Option<Unmounted> {
 ///
 /// If the watchdog is gone (killed), gives no answer in time (stopped,
 /// say), or is still there once its time is up, nobody else will stop the
-/// session or unmount: waytty kills the whole session, the watchdog
-/// included, at once, and notes it for `unmount_if_watchdog_failed`, which
-/// the caller runs next.
+/// session: waytty kills the whole session, the watchdog included, at once.
+/// An answer that nothing is left is noted for `unmount_unless_confirmed`,
+/// which the caller runs next: without one (whether the watchdog failed,
+/// died during its last unmount, or was never asked), waytty unmounts what
+/// is left itself.
 ///
 /// Also runs from the panic hook (without `unmount`): no allocation, no
 /// logging, bounded time. If another teardown holds the scan buffer (a
@@ -2791,7 +2797,10 @@ fn stop_session(pgid: i32, grace: Duration, mut procs: Option<&mut [Proc]>, unmo
     let mut unmounted = false;
     if unmount && !failed {
         match request_unmount() {
-            Some(Unmounted::All) => unmounted = true,
+            Some(Unmounted::All) => {
+                unmounted = true;
+                UNMOUNT_CONFIRMED.store(true, Ordering::Relaxed);
+            }
             Some(r) => {
                 let why = if r == Unmounted::Remain { "some FUSE filesystems are still mounted" } else { "the mount points are unknown" };
                 tracing::warn!("unmounting the session's FUSE filesystems: {why}; the watchdog tries again before its final kill");
@@ -2806,7 +2815,6 @@ fn stop_session(pgid: i32, grace: Duration, mut procs: Option<&mut [Proc]>, unmo
         }
         // Stopped or not, the watchdog goes too: SIGKILL, also through
         // `cgroup.kill`.
-        WATCHDOG_FAILED.store(true, Ordering::Relaxed);
         round(libc::SIGKILL, 0);
         wait(&mut round, 0, Duration::from_secs(2), Duration::from_millis(20));
         return killed;
@@ -2818,11 +2826,8 @@ fn stop_session(pgid: i32, grace: Duration, mut procs: Option<&mut [Proc]>, unmo
         return killed;
     }
     // Still there past its time: stuck, its unmount perhaps unfinished.
-    if !unmounted && watchdog_alive(pgid) {
-        if unmount {
-            tracing::warn!("waytty's watchdog didn't finish in time; killing the whole session, the watchdog included");
-        }
-        WATCHDOG_FAILED.store(true, Ordering::Relaxed);
+    if unmount && !unmounted && watchdog_alive(pgid) {
+        tracing::warn!("waytty's watchdog didn't finish in time; killing the whole session, the watchdog included");
     }
     round(libc::SIGKILL, 0);
     wait(&mut round, 0, Duration::from_secs(2), Duration::from_millis(20));

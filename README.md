@@ -490,16 +490,21 @@ mount points unknown. Unless the answer was "all unmounted" (or waytty
 died, or panicked), it tries again when waytty's end closes, before the
 final kill: a stalled helper never keeps the session alive.
 If the watchdog is gone (killed) or doesn't answer in time (stopped, say),
-waytty kills the whole session itself, the watchdog included, and then runs
-the same bounded unmount. Those helpers are waytty's, outside the session:
-one could only outlive it if waytty died during that unmount too.
+waytty kills the whole session itself, the watchdog included. Unless the
+watchdog answered "all unmounted", waytty then looks once the session is
+gone, whatever became of the watchdog (it may have died during its last
+unmount; a panic never waits for its answer), and runs the same bounded
+unmount on whatever FUSE filesystem is still there. Those helpers are
+waytty's, outside the session: one could only outlive it if waytty died
+during that unmount too (see [Caveats](#caveats)).
 It checks what it is given first:
 the runtime dir must be waytty's own `waytty-session-<pid>` (or the private
 `XDG_RUNTIME_DIR` waytty made; ours, 0700, not a symlink) and the cgroup
 exactly the one waytty made for it, or it leaves them alone.
 
 A panic runs the same teardown before waytty exits (the watchdog
-unmounts), then removes the private runtime dirs waytty made. Removal never
+unmounts, then waytty unmounts whatever is left), then removes the private
+runtime dirs waytty made. Removal never
 crosses into another filesystem: whatever is still mounted there stays,
 with the dirs holding it. If `/proc/self/mountinfo` can't be read, nothing
 in them is deleted.
