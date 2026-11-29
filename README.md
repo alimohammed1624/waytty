@@ -148,7 +148,9 @@ waytty                   # or: waytty --desktop sway, waytty -- labwc
 
 With no arguments waytty runs your own desktop (see
 [below](#which-desktop-plain-waytty-runs)). waytty spawns the command with `WAYLAND_DISPLAY` pointing at itself and exits
-when the command exits. Every session is [isolated](#isolation) from your
+when the command exits, with its exit status (128 + the signal if it was
+killed). Stopped by a signal itself (SIGTERM, SIGHUP, SIGINT), waytty exits
+with 128 + that signal: 143, 129, 130. Every session is [isolated](#isolation) from your
 real one by default: it gets its own config, data, state and cache dirs, so
 a nested desktop can't rewrite your real settings or start your autostart
 apps. The command can be any Wayland client: `waytty -- foot`

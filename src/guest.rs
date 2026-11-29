@@ -28,6 +28,9 @@ pub struct Core {
     pub child_pid: Option<i32>,
     pub exit_code: Option<i32>,
     pub quit_requested: bool,
+    /// The termination signal that made waytty quit, if one did: then it
+    /// exits with 128 + it (unless the command's exit status came first).
+    pub signal: Option<i32>,
     /// A fatal error to report once the terminal is restored.
     pub fatal: Option<String>,
     /// evdev keycodes currently held down, as the guest sees them.
@@ -44,6 +47,7 @@ impl Core {
             child_pid: None,
             exit_code: None,
             quit_requested: false,
+            signal: None,
             fatal: None,
             pressed_keys: HashSet::new(),
             prefer_base_layout,
@@ -240,7 +244,9 @@ pub fn run<G: Guest>(
             Signal::SIGCHLD => reap_children(g.core()),
             sig => {
                 tracing::info!("received {sig:?}, shutting down");
-                g.core().quit();
+                let core = g.core();
+                core.signal.get_or_insert(sig as i32);
+                core.quit();
             }
         })
         .map_err(|e| anyhow::anyhow!("insert signal source: {e}"))?;
@@ -354,5 +360,7 @@ pub fn run<G: Guest>(
     if let Some(msg) = core.fatal.take() {
         anyhow::bail!(msg);
     }
-    Ok(core.exit_code.unwrap_or(0))
+    // The command's exit status; else, quit by a signal, the shell's
+    // convention: 128 + it.
+    Ok(core.exit_code.or(core.signal.map(|s| 128 + s)).unwrap_or(0))
 }
