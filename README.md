@@ -442,7 +442,9 @@ The child starts in a cgroup of its own, before it runs anything: a
 transient scope of your systemd user manager (`waytty-<pid>-<n>.scope`, as
 `systemd-run --user --scope` makes), or, without a reachable user manager, a
 new cgroup under waytty's own if that one is delegated to you (marked with
-systemd's `user.delegate`). Every process
+systemd's `user.delegate`), removed after teardown; one a killed waytty
+left behind (`waytty-session-<pid>`, empty, its waytty gone) is removed by
+the next start, with `rmdir` only. Every process
 the session starts lands there, including daemons that detach (`setsid`,
 double forks, D-Bus-activated services, portals, `kded`). On exit they get
 SIGTERM, then SIGKILL through `cgroup.kill` after 3 seconds; the cgroup's

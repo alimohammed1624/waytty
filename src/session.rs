@@ -603,7 +603,11 @@ fn check_private_runtime_dir(dir: &Path) -> Result<SessionDir, String> {
 /// (`ensure_runtime_dir`) in the temp dir. Run after `ensure_runtime_dir`
 /// (this run's own is locked, so live) and before this run makes its session
 /// dir (`child_runtime_dir`).
+///
+/// Also removes the empty cgroups earlier runs made in a delegated subtree
+/// (see `sweep_stale_cgroups`).
 pub fn sweep_stale_session_dirs() {
+    sweep_stale_cgroups();
     let rt = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
     sweep_dirs(rt.as_deref(), &std::env::temp_dir(), std::process::id(), &mut read_mountinfo);
 }
@@ -2331,23 +2335,70 @@ fn systemd_scope(pid: i32, name: &str) -> anyhow::Result<String> {
 fn delegated_cgroup(pid: i32, mount: &Path) -> anyhow::Result<String> {
     let own = cgroup_of("self").context("reading /proc/self/cgroup")?;
     let dir = mount.join(own.trim_start_matches('/'));
-    let c_dir = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes())?;
-    let delegated = [c"user.delegate", c"trusted.delegate"].iter().any(|attr| {
-        let mut v = [0u8; 8];
-        let n = unsafe { libc::getxattr(c_dir.as_ptr(), attr.as_ptr(), v.as_mut_ptr().cast(), v.len()) };
-        n == 1 && v[0] == b'1'
-    });
-    if !delegated {
+    if !delegated(&dir) {
         bail!("{} is not delegated", dir.display());
     }
-    let sub = dir.join(format!("waytty-session-{}", std::process::id()));
+    let sub = dir.join(format!("{SESSION_DIR_PREFIX}{}", std::process::id()));
     DirBuilder::new().mode(0o755).create(&sub).with_context(|| format!("creating {}", sub.display()))?;
     if let Err(e) = std::fs::write(sub.join("cgroup.procs"), pid.to_string()) {
         let _ = std::fs::remove_dir(&sub);
         return Err(e).with_context(|| format!("moving the session into {}", sub.display()));
     }
     let _ = CG_OWN_DIR.set(std::ffi::CString::new(sub.as_os_str().as_encoded_bytes())?);
-    Ok(format!("{}/waytty-session-{}", own.trim_end_matches('/'), std::process::id()))
+    Ok(format!("{}/{SESSION_DIR_PREFIX}{}", own.trim_end_matches('/'), std::process::id()))
+}
+
+/// Whether the cgroup `dir` is delegated to us (systemd's `user.delegate`
+/// or `trusted.delegate` mark).
+fn delegated(dir: &Path) -> bool {
+    let Ok(c_dir) = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()) else { return false };
+    [c"user.delegate", c"trusted.delegate"].iter().any(|attr| {
+        let mut v = [0u8; 8];
+        let n = unsafe { libc::getxattr(c_dir.as_ptr(), attr.as_ptr(), v.as_mut_ptr().cast(), v.len()) };
+        n == 1 && v[0] == b'1'
+    })
+}
+
+/// Remove the cgroups that earlier runs made in the delegated subtree waytty
+/// runs in (see `delegated_cgroup`) and left behind, killed (SIGKILL) before
+/// their teardown removed them: the watchdog stops the session but can't
+/// remove the cgroup it is in. Only those named as ours
+/// (`waytty-session-<pid>`), with that waytty gone (or our own pid, whose
+/// cgroup isn't made yet: a leftover) and no process left in them
+/// (`cgroup.events` says `populated 0`), and only with `rmdir` (which fails
+/// on one with processes or cgroups in it).
+fn sweep_stale_cgroups() {
+    use std::os::unix::ffi::OsStrExt;
+    let (Some(mount), Some(own)) = (cgroup2_mount(), cgroup_of("self")) else { return };
+    let dir = mount.join(own.trim_start_matches('/'));
+    if !delegated(&dir) {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(&dir) else { return };
+    let me = std::process::id();
+    for entry in entries.flatten() {
+        let Some(pid) = session_dir_pid(entry.file_name().as_bytes()) else { continue };
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let path = entry.path();
+        let events = std::fs::read_to_string(path.join("cgroup.events")).ok();
+        if !stale_cgroup(pid, events.as_deref(), me, pid_gone) {
+            continue;
+        }
+        match std::fs::remove_dir(&path) {
+            Ok(()) => tracing::info!("removed cgroup {}, left behind by waytty {pid}", path.display()),
+            Err(e) => tracing::warn!("not removing cgroup {}, left behind by waytty {pid}: {e}", path.display()),
+        }
+    }
+}
+
+/// Whether a cgroup waytty `pid` made (`delegated_cgroup`) is a leftover to
+/// remove: `events` (its `cgroup.events`) says it is empty, and that waytty
+/// is `gone` (or is us, `me`: ours isn't made yet).
+fn stale_cgroup(pid: u32, events: Option<&str>, me: u32, gone: impl Fn(u32) -> bool) -> bool {
+    let empty = events.is_some_and(|e| e.lines().any(|l| l == "populated 0"));
+    empty && (pid == me || gone(pid))
 }
 
 /// Open the cgroup files teardown uses (see `CG_KILL`).
@@ -3634,6 +3685,18 @@ mod sweep_tests {
         assert!(swept);
         std::fs::remove_dir_all(rt).unwrap();
         std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn stale_cgroups_are_empty_and_their_waytty_gone() {
+        let (empty, busy) = ("populated 0\nfrozen 0\n", "populated 1\nfrozen 0\n");
+        let gone = |pid: u32| pid != 7;
+        assert!(stale_cgroup(5, Some(empty), 1, gone), "empty, its waytty gone");
+        assert!(!stale_cgroup(5, Some(busy), 1, gone), "processes left in it");
+        assert!(!stale_cgroup(7, Some(empty), 1, gone), "its waytty lives (its session may be starting)");
+        assert!(stale_cgroup(7, Some(empty), 7, gone), "our own pid: a leftover");
+        assert!(!stale_cgroup(5, None, 1, gone), "cgroup.events unreadable");
+        assert!(!stale_cgroup(5, Some("frozen 0\n"), 1, gone), "no populated line");
     }
 
     #[test]
