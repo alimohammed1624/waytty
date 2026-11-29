@@ -1024,7 +1024,7 @@ fn parse_mountinfo(mountinfo: &str) -> Option<Vec<Mount>> {
 
 /// Debug builds: `WAYTTY_DEBUG_MOUNTINFO=FILE` reads FILE instead of
 /// /proc/self/mountinfo (a missing one: unreadable); `WAYTTY_DEBUG_UNMOUNT_HELPER=PROG`
-/// unmounts with PROG alone (a stalled helper). Read on first use, never in
+/// tries PROG first, before the real helpers (a stalled helper). Read on first use, never in
 /// the panic hook (the sweep comes first).
 #[cfg(debug_assertions)]
 fn debug_path(var: &'static str) -> Option<&'static Path> {
@@ -1122,12 +1122,13 @@ fn unmount_fuse_under(dir: &Path) {
 
 /// Unmount `mounts` (FUSE mount points), bounded (see `unmount_fuse_under`).
 fn unmount_fuse(mounts: &[PathBuf]) {
-    let tries: [(&OsStr, &[&str]); 3] =
-        [("fusermount3".as_ref(), &["-u", "-z"]), ("fusermount".as_ref(), &["-u", "-z"]), ("umount".as_ref(), &["-l"])];
+    #[allow(unused_mut)]
+    let mut tries: Vec<(&OsStr, &[&str])> =
+        vec![("fusermount3".as_ref(), &["-u", "-z"]), ("fusermount".as_ref(), &["-u", "-z"]), ("umount".as_ref(), &["-l"])];
     #[cfg(debug_assertions)]
-    let debug = debug_path("WAYTTY_DEBUG_UNMOUNT_HELPER").map(|p| [(p.as_os_str(), &["-u", "-z"][..])]);
-    #[cfg(debug_assertions)]
-    let tries: &[(&OsStr, &[&str])] = debug.as_ref().map_or(&tries[..], |d| &d[..]);
+    if let Some(p) = debug_path("WAYTTY_DEBUG_UNMOUNT_HELPER") {
+        tries.insert(0, (p.as_os_str(), &["-u", "-z"]));
+    }
     let deadline = Instant::now() + UNMOUNT_LIMIT;
     'mounts: for mp in mounts {
         for (prog, args) in tries.iter() {
@@ -1141,10 +1142,8 @@ fn unmount_fuse(mounts: &[PathBuf]) {
             match run_bounded(prog, &argv, left.min(UNMOUNT_HELPER_LIMIT)) {
                 Some(true) => continue 'mounts,
                 Some(false) => {}
-                None => {
-                    eprintln!("waytty: {} {} timed out; killed it", prog.to_string_lossy(), mp.display());
-                    continue 'mounts;
-                }
+                // The next one may still manage, time permitting.
+                None => eprintln!("waytty: {} {} timed out; killed it", prog.to_string_lossy(), mp.display()),
             }
         }
         eprintln!("waytty: couldn't unmount {}", mp.display());
