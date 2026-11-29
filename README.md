@@ -150,7 +150,8 @@ With no arguments waytty runs your own desktop (see
 [below](#which-desktop-plain-waytty-runs)). waytty spawns the command with `WAYLAND_DISPLAY` pointing at itself and exits
 when the command exits, with its exit status (128 + the signal if it was
 killed). Stopped by a signal itself (SIGTERM, SIGHUP, SIGINT), waytty exits
-with 128 + that signal: 143, 129, 130. Every session is [isolated](#isolation) from your
+with 128 + that signal: 143, 129, 130 (further signals during its teardown
+are ignored). A panic exits with 101, whichever thread panicked. Every session is [isolated](#isolation) from your
 real one by default: it gets its own config, data, state and cache dirs, so
 a nested desktop can't rewrite your real settings or start your autostart
 apps. The command can be any Wayland client: `waytty -- foot`
@@ -785,6 +786,9 @@ dmabufs), 0.1.3 took 670 ms per typed character: every frame was a full
   (it is outside the session). The mount it was after is unmounted by the
   next waytty to start; the helper itself is left alone and exits when its
   unmount does.
+* **A SIGKILLed waytty leaves its `wayland-N` socket and lock file** in
+  `XDG_RUNTIME_DIR`, as any Wayland compositor does; the next compositor to
+  bind that name reuses them.
 * **Fonts look large in nested labwc.** wlroots reports a physical size of 0
   mm for nested outputs, and some apps pick a larger default font then.
 
