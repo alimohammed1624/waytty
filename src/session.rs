@@ -692,9 +692,10 @@ enum LockState {
 
 /// The lock of the session dir open as `dir`, taken if free.
 fn session_lock_state(dir: libc::c_int) -> LockState {
-    // O_NONBLOCK: a FIFO in its place must not hang the open.
+    // O_NONBLOCK: a FIFO in its place must not hang the open. O_RDWR: NFS
+    // emulates flock with a write lock, which needs write access.
     let fd = unsafe {
-        libc::openat(dir, SESSION_LOCK.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        libc::openat(dir, SESSION_LOCK.as_ptr(), libc::O_RDWR | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
     };
     if fd < 0 {
         let e = std::io::Error::last_os_error();
