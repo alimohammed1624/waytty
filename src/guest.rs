@@ -255,7 +255,11 @@ pub fn run<G: Guest>(
                         break;
                     }
                 } else if n == 0 {
+                    // A hangup (an SSH drop, say). It comes with SIGHUP,
+                    // which may not be read before the loop ends: exit as
+                    // if it had been (128 + it).
                     tracing::info!("terminal closed");
+                    core.signal.get_or_insert(libc::SIGHUP);
                     core.quit();
                     break;
                 } else {
@@ -263,7 +267,11 @@ pub fn run<G: Guest>(
                     if err.kind() == std::io::ErrorKind::Interrupted {
                         continue;
                     }
-                    if err.kind() != std::io::ErrorKind::WouldBlock {
+                    if err.raw_os_error() == Some(libc::EIO) {
+                        tracing::info!("terminal hung up");
+                        core.signal.get_or_insert(libc::SIGHUP);
+                        core.quit();
+                    } else if err.kind() != std::io::ErrorKind::WouldBlock {
                         tracing::warn!("terminal read failed: {err}");
                         core.quit();
                     }
