@@ -3236,9 +3236,10 @@ mod sweep_tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
-    /// A private runtime dir for a test.
+    /// A private runtime dir for a test. In /tmp, short: the sockets in the
+    /// dirs nested in it must fit `sockaddr_un` (a long `TMPDIR` wouldn't).
     fn runtime(tag: &str) -> PathBuf {
-        let rt = std::env::temp_dir().join(format!("waytty-sweep-{tag}-{}", std::process::id()));
+        let rt = Path::new("/tmp").join(format!("wts-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&rt);
         DirBuilder::new().mode(0o700).create(&rt).unwrap();
         rt
