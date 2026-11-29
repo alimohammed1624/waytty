@@ -658,11 +658,13 @@ fn runtime_dir_name(name: &[u8]) -> bool {
 /// FUSE filesystems (ours, if mountinfo says) still mounted in a stale dir
 /// (its teardown, the watchdog's and waytty's, both failed) are unmounted
 /// first, bounded as in teardown (see `unmount_stale`): found by the path
-/// the dir's file descriptor resolves to, and unmounted through it, so a
-/// symlink in the dir can't send the helper elsewhere. Then the mount points
-/// are read again; if anything at all is still mounted in it, the dir stays
-/// whole, logged (the next start tries again). If the mount points are
-/// unknown, nothing is swept at all.
+/// the dir's file descriptor resolves to, each opened from it and checked
+/// to be the mount mountinfo listed, and unmounted through that file
+/// descriptor, so nothing put in its place since (a symlink, say) can send
+/// the helper elsewhere. Then the mount points are read again; if anything
+/// at all is still mounted in it, the dir stays whole, logged (the next
+/// start tries again). If the mount points are unknown, nothing is swept at
+/// all.
 fn sweep_in(rt: &Path, only: Option<&str>, kind: DirKind, me: u32, read: &mut dyn FnMut() -> Option<Vec<Mount>>) {
     use std::os::unix::ffi::OsStrExt;
     let Some(mut mounts) = read() else {
@@ -771,8 +773,7 @@ fn sweep_in(rt: &Path, only: Option<&str>, kind: DirKind, me: u32, read: &mut dy
             }
         };
         let uid_ok = |m: &Mount| m.owner.is_none_or(|o| o == uid);
-        let fuse: Vec<PathBuf> =
-            mounts.iter().filter(|m| m.point.starts_with(&canon) && is_fuse(&m.fstype) && uid_ok(m)).map(|m| m.point.clone()).collect();
+        let fuse: Vec<Mount> = mounts.iter().filter(|m| m.point.starts_with(&canon) && is_fuse(&m.fstype) && uid_ok(m)).cloned().collect();
         if !fuse.is_empty() {
             let all: Vec<PathBuf> = mounts.iter().filter(|m| m.point.starts_with(&canon)).map(|m| m.point.clone()).collect();
             tracing::warn!("{} FUSE filesystem(s) still mounted in {}, left behind by {by}; unmounting them", fuse.len(), path.display());
@@ -1134,6 +1135,8 @@ pub fn link_socket(rt: &Path, socket_name: &OsStr) -> anyhow::Result<()> {
 /// A mount point from /proc/self/mountinfo.
 #[derive(Clone, Debug, PartialEq)]
 struct Mount {
+    /// The mount id (as `statx`'s `STATX_MNT_ID`).
+    id: u64,
     fstype: String,
     /// Canonical.
     point: PathBuf,
@@ -1149,12 +1152,14 @@ fn parse_mountinfo(mountinfo: &str) -> Option<Vec<Mount>> {
         .filter(|l| !l.is_empty())
         .map(|line| {
             let (pre, post) = line.split_once(" - ")?;
-            let mp = pre.split(' ').nth(4).filter(|mp| mp.starts_with('/'))?;
+            let mut pre = pre.split(' ');
+            let id = pre.next()?.parse().ok()?;
+            let mp = pre.nth(3).filter(|mp| mp.starts_with('/'))?;
             let mut post = post.split(' ');
             let fstype = post.next().filter(|t| !t.is_empty())?;
             // Then the source, then the superblock options.
             let owner = post.nth(1).and_then(|opts| opts.split(',').find_map(|o| o.strip_prefix("user_id=")?.parse().ok()));
-            Some(Mount { fstype: fstype.to_string(), point: PathBuf::from(OsString::from_vec(unescape_mountinfo(mp))), owner })
+            Some(Mount { id, fstype: fstype.to_string(), point: PathBuf::from(OsString::from_vec(unescape_mountinfo(mp))), owner })
         })
         .collect::<Option<Vec<_>>>()?;
     // There is always one: the root.
@@ -1311,7 +1316,7 @@ fn unmount_fuse_under(dir: &Path) -> Unmounted {
         return Unmounted::All;
     }
     let targets: Vec<Target> = mounts.iter().map(|mp| Target { arg: mp.clone(), fd: None, shown: mp }).collect();
-    unmount_fuse(&targets);
+    unmount_fuse(&targets, HELPERS);
     match fuse_mounts_under(dir) {
         Some(left) if left.is_empty() => Unmounted::All,
         Some(left) => {
@@ -1323,19 +1328,31 @@ fn unmount_fuse_under(dir: &Path) -> Unmounted {
 }
 
 /// A FUSE mount point to unmount: the path handed to the helpers, the file
-/// descriptor that path goes through (`/proc/self/fd/N/...`, inherited by
-/// them; see `pin_mount`), and the mount point, for messages.
+/// descriptor that path is (`/proc/self/fd/N`, inherited by them; see
+/// `pin_mount`), and the mount point, for messages.
 struct Target<'a> {
     arg: PathBuf,
     fd: Option<libc::c_int>,
     shown: &'a Path,
 }
 
-/// Unmount `mounts` (FUSE mount points), bounded (see `unmount_fuse_under`).
-fn unmount_fuse(mounts: &[Target]) {
+/// The unmount helpers, with their arguments (the mount point follows), in
+/// the order they are tried.
+type Helpers = &'static [(&'static str, &'static [&'static str])];
+const HELPERS: Helpers = &[("fusermount3", &["-u", "-z"]), ("fusermount", &["-u", "-z"]), ("umount", &["-l"])];
+
+/// The helpers that take a mount point as `/proc/self/fd/N` (N: its root,
+/// open): only umount. It resolves that to the path the file descriptor is
+/// at, then unmounts the last name in its parent without following a
+/// symlink (`UMOUNT_NOFOLLOW`). fusermount3 looks the path itself up in the
+/// mount table, and finds nothing.
+const FD_HELPERS: Helpers = &[("umount", &["-l"])];
+
+/// Unmount `mounts` (FUSE mount points) with `helpers`, bounded (see
+/// `unmount_fuse_under`).
+fn unmount_fuse(mounts: &[Target], helpers: Helpers) {
     #[allow(unused_mut)]
-    let mut tries: Vec<(&OsStr, &[&str])> =
-        vec![("fusermount3".as_ref(), &["-u", "-z"]), ("fusermount".as_ref(), &["-u", "-z"]), ("umount".as_ref(), &["-l"])];
+    let mut tries: Vec<(&OsStr, &[&str])> = helpers.iter().map(|(p, a)| (p.as_ref(), *a)).collect();
     // Debug builds: `WAYTTY_DEBUG_UNMOUNT_HELPER_TIMES=N` tries the debug
     // helper N times (default 1) before the real ones: past the budget.
     #[cfg(debug_assertions)]
@@ -1367,66 +1384,87 @@ fn unmount_fuse(mounts: &[Target]) {
     }
 }
 
-/// The FUSE mount point `point` in the dir open as `dir` (at `canon`, where
-/// that file descriptor resolves to), pinned: the dir holding it, opened
-/// from `dir` one name at a time without following a symlink, never
-/// leaving `dir`'s mount nor opening a mount point (`mounts`: those in
-/// `dir`), and its last name. `None` if it isn't there that way.
-fn pin_mount(dir: libc::c_int, canon: &Path, point: &Path, mounts: &[PathBuf]) -> Option<(OwnedFd, std::ffi::CString)> {
+/// The FUSE mount `m` in the dir open as `dir` (at `canon`, where that file
+/// descriptor resolves to), pinned: its root, opened (`O_PATH`) from `dir`
+/// one name at a time without following a symlink, never leaving `dir`'s
+/// mount nor passing a mount point (`mounts`: those in `dir`) on the way,
+/// and verified to be that very mount: the root of the mount whose id
+/// mountinfo gave. A name replaced since mountinfo was read (by a symlink,
+/// a dir, another mount) fails that. Cached attributes only: the FUSE
+/// filesystem is not asked. `Err`: why not.
+fn pin_mount(dir: libc::c_int, canon: &Path, m: &Mount, mounts: &[PathBuf]) -> Result<OwnedFd, String> {
     use std::os::unix::ffi::OsStrExt;
+    let outside = || "not reachable from its runtime dir without leaving it".to_string();
     let mut names = Vec::new();
-    for c in point.strip_prefix(canon).ok()?.components() {
+    for c in m.point.strip_prefix(canon).map_err(|_| outside())?.components() {
         match c {
-            std::path::Component::Normal(n) => names.push(std::ffi::CString::new(n.as_bytes()).ok()?),
-            _ => return None,
+            std::path::Component::Normal(n) => names.push(std::ffi::CString::new(n.as_bytes()).map_err(|_| outside())?),
+            _ => return Err(outside()),
         }
     }
-    let last = names.pop()?;
-    let here = mount_of(dir)?;
-    let mut at = unsafe { std::os::fd::BorrowedFd::borrow_raw(dir) }.try_clone_to_owned().ok()?;
+    let last = names.pop().ok_or_else(outside)?;
+    let here = mount_of(dir).ok_or_else(outside)?;
+    let mut at = unsafe { std::os::fd::BorrowedFd::borrow_raw(dir) }.try_clone_to_owned().map_err(|e| e.to_string())?;
     let mut path = canon.to_path_buf();
     for n in names {
         path.push(OsStr::from_bytes(n.to_bytes()));
         // A mount inside another one goes with it (lazily unmounted).
         if mounts.contains(&path) {
-            return None;
+            return Err(outside());
         }
-        let next = open_dir_at(at.as_raw_fd(), &n).ok()?;
+        let next = open_dir_at(at.as_raw_fd(), &n).map_err(|_| outside())?;
         if mount_of(next.as_raw_fd()) != Some(here) {
-            return None;
+            return Err(outside());
         }
         at = next;
     }
-    Some((at, last))
+    let fd = unsafe {
+        libc::openat(at.as_raw_fd(), last.as_ptr(), libc::O_PATH | libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC)
+    };
+    if fd < 0 {
+        let e = std::io::Error::last_os_error();
+        return Err(match e.raw_os_error() {
+            // O_PATH opens a symlink itself, and then it is no dir.
+            Some(libc::ELOOP | libc::ENOTDIR) => "it is a symlink (or no dir) now".into(),
+            _ => e.to_string(),
+        });
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    match mount_at(fd.as_raw_fd(), c"", libc::AT_EMPTY_PATH) {
+        Some(((Some(id), _), true)) if id == m.id => Ok(fd),
+        Some(((Some(id), _), root)) => Err(format!(
+            "it is not that mount now (mount id {id}{}, not {})",
+            if root { "" } else { ", not a mount's root" },
+            m.id
+        )),
+        Some(((None, _), _)) => Err("its mount id is unknown (kernel too old)".into()),
+        None => Err(std::io::Error::last_os_error().to_string()),
+    }
 }
 
 /// Unmount the FUSE filesystems `fuse` (outermost first) in the stale dir
 /// open as `dir` (at `canon`; `mounts`: every mount point in it), bounded as
-/// in teardown (see `unmount_fuse_under`). Each goes to the helpers as
-/// `/proc/self/fd/N/NAME`, N the dir holding it (see `pin_mount`), which
-/// they inherit: they resolve it to that very dir, not to whatever a path
-/// leads to by then.
-fn unmount_stale(dir: libc::c_int, canon: &Path, fuse: &[PathBuf], mounts: &[PathBuf]) {
-    use std::os::unix::ffi::OsStrExt;
+/// in teardown (see `unmount_fuse_under`). Each goes to the helpers that
+/// take one that way (`FD_HELPERS`) as `/proc/self/fd/N`, N its root,
+/// pinned and verified (see `pin_mount`), which they inherit: they unmount
+/// that very mount, not whatever its path leads to by then. One that fails
+/// verification is left alone, logged.
+fn unmount_stale(dir: libc::c_int, canon: &Path, fuse: &[Mount], mounts: &[PathBuf]) {
     let mut pinned = Vec::new();
-    for mp in fuse {
-        if fuse.iter().any(|o| o != mp && mp.starts_with(o)) {
+    for m in fuse {
+        if fuse.iter().any(|o| o.point != m.point && m.point.starts_with(&o.point)) {
             continue;
         }
-        match pin_mount(dir, canon, mp, mounts) {
-            Some((fd, name)) => pinned.push((fd, name, mp)),
-            None => tracing::warn!("not unmounting {}: not reachable from its runtime dir without leaving it", mp.display()),
+        match pin_mount(dir, canon, m, mounts) {
+            Ok(fd) => pinned.push((fd, &m.point)),
+            Err(why) => tracing::warn!("not unmounting {}: {why}", m.point.display()),
         }
     }
     let targets: Vec<Target> = pinned
         .iter()
-        .map(|(fd, name, mp)| Target {
-            arg: Path::new(&format!("/proc/self/fd/{}", fd.as_raw_fd())).join(OsStr::from_bytes(name.to_bytes())),
-            fd: Some(fd.as_raw_fd()),
-            shown: mp,
-        })
+        .map(|(fd, mp)| Target { arg: format!("/proc/self/fd/{}", fd.as_raw_fd()).into(), fd: Some(fd.as_raw_fd()), shown: mp })
         .collect();
-    unmount_fuse(&targets);
+    unmount_fuse(&targets, FD_HELPERS);
 }
 
 /// Set in the watchdog (see `watchdog`), for messages.
@@ -3274,7 +3312,7 @@ mod sweep_tests {
     }
 
     fn mounts() -> Option<Vec<Mount>> {
-        Some(vec![Mount { fstype: "ext4".into(), point: "/".into(), owner: None }])
+        Some(vec![Mount { id: 0, fstype: "ext4".into(), point: "/".into(), owner: None }])
     }
 
     /// Reads `m` as the mount points, every time.
@@ -3413,7 +3451,7 @@ mod sweep_tests {
         assert!(stale.join("dbus-1/deep/file").exists(), "mount points unknown: nothing deleted");
         std::fs::create_dir(stale.join("doc")).unwrap();
         let canon = std::fs::canonicalize(&stale).unwrap();
-        sweep_in(&root, None, DirKind::Runtime, me, &mut fixed(Some(vec![Mount { fstype: "tmpfs".into(), point: canon.join("doc"), owner: None }])));
+        sweep_in(&root, None, DirKind::Runtime, me, &mut fixed(Some(vec![Mount { id: 0, fstype: "tmpfs".into(), point: canon.join("doc"), owner: None }])));
         assert!(
             stale.join("doc").exists() && stale.join("dbus-1/deep/file").exists() && stale.join(".waytty.lock").exists(),
             "a mount in it (not FUSE: not unmounted): the dir stays whole"
@@ -3444,12 +3482,12 @@ mod sweep_tests {
         // Something still mounted in it (another uid's FUSE filesystem: not
         // ours to unmount): the dir stays whole.
         let canon = std::fs::canonicalize(&stale).unwrap();
-        let other = Some(vec![Mount { fstype: "fuse.x".into(), point: canon.join("pipewire"), owner: Some(unsafe { libc::getuid() } + 1) }]);
+        let other = Some(vec![Mount { id: 0, fstype: "fuse.x".into(), point: canon.join("pipewire"), owner: Some(unsafe { libc::getuid() } + 1) }]);
         sweep_in(&rt, None, DirKind::Session, std::process::id(), &mut fixed(other));
         assert!(stale.join("pipewire/deep/file").exists() && stale.join("bus").exists(), "nothing deleted");
         assert!(stale.join(".waytty.lock").exists(), "still recognisable as stale");
         // Unknown after unmounting: nothing deleted either.
-        let fuse = vec![Mount { fstype: "fuse.portal".into(), point: canon.join("pipewire"), owner: None }];
+        let fuse = vec![Mount { id: 0, fstype: "fuse.portal".into(), point: canon.join("pipewire"), owner: None }];
         let mut reads = 0;
         sweep_in(&rt, None, DirKind::Session, std::process::id(), &mut || {
             reads += 1;
@@ -3470,7 +3508,7 @@ mod sweep_tests {
         let stale = session_dir(&rt, dead_pid(), true);
         std::fs::create_dir(stale.join("doc")).unwrap();
         let (live_c, stale_c) = (std::fs::canonicalize(&live).unwrap(), std::fs::canonicalize(&stale).unwrap());
-        let portal = |at: &Path| Mount { fstype: "fuse.portal".into(), point: at.join("doc"), owner: Some(uid) };
+        let portal = |at: &Path| Mount { id: 0, fstype: "fuse.portal".into(), point: at.join("doc"), owner: Some(uid) };
         // Mounted in both: the live one's is never considered; the stale
         // one's (no real mount here: the helpers fail) is gone when looked
         // at again, so the dir goes.
@@ -3493,15 +3531,24 @@ mod sweep_tests {
         let outside = rt.join("outside");
         std::fs::create_dir_all(outside.join("doc")).unwrap();
         std::os::unix::fs::symlink(&outside, rt.join("d/link")).unwrap();
+        std::os::unix::fs::symlink(outside.join("doc"), rt.join("d/a/b/swapped")).unwrap();
         let dir = File::open(rt.join("d")).unwrap();
         let canon = std::fs::read_link(format!("/proc/self/fd/{}", dir.as_raw_fd())).unwrap();
-        let (fd, name) = pin_mount(dir.as_raw_fd(), &canon, &canon.join("a/b/doc"), &[]).unwrap();
-        assert_eq!(name.as_c_str(), c"doc");
-        assert_eq!(std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd())).unwrap(), canon.join("a/b"));
-        assert!(pin_mount(dir.as_raw_fd(), &canon, &canon.join("link/doc"), &[]).is_none(), "symlink not followed");
-        assert!(pin_mount(dir.as_raw_fd(), &canon, &canon.join("a/../link/doc"), &[]).is_none(), "no ..");
-        assert!(pin_mount(dir.as_raw_fd(), &canon, &outside.join("doc"), &[]).is_none(), "not in the dir");
-        assert!(pin_mount(dir.as_raw_fd(), &canon, &canon.join("a/b/doc"), &[canon.join("a")]).is_none(), "no mount point opened");
+        let at = |p: PathBuf| Mount { id: 0, fstype: "fuse.portal".into(), point: p, owner: None };
+        let pin = |p: PathBuf, mounts: &[PathBuf]| pin_mount(dir.as_raw_fd(), &canon, &at(p), mounts);
+        // A plain dir (on the dir's own mount) is no mount's root, whatever
+        // id mountinfo gave.
+        let plain = pin(canon.join("a/b/doc"), &[]).unwrap_err();
+        assert!(plain.contains("not that mount"), "{plain}");
+        let mut own = at(canon.join("a/b/doc"));
+        own.id = mount_of(dir.as_raw_fd()).unwrap().0.unwrap();
+        let same_id = pin_mount(dir.as_raw_fd(), &canon, &own, &[]).unwrap_err();
+        assert!(same_id.contains("not a mount's root"), "{same_id}");
+        assert_eq!(pin(canon.join("a/b/swapped"), &[]).unwrap_err(), "it is a symlink (or no dir) now");
+        assert!(pin(canon.join("link/doc"), &[]).unwrap_err().contains("without leaving"), "symlink not followed");
+        assert!(pin(canon.join("a/../link/doc"), &[]).unwrap_err().contains("without leaving"), "no ..");
+        assert!(pin(outside.join("doc"), &[]).unwrap_err().contains("without leaving"), "not in the dir");
+        assert!(pin(canon.join("a/b/doc"), &[canon.join("a")]).unwrap_err().contains("without leaving"), "no mount point passed");
         std::fs::remove_dir_all(rt).unwrap();
     }
 }
@@ -3516,7 +3563,7 @@ mod mountinfo_tests {
                     90 22 0:60 / /run/user/1000/waytty-session-7/doc rw - fuse.portal portal rw,user_id=1000,group_id=1000\n\
                     92 22 0:62 / /run/user/1000/waytty-session-7/a\\040b rw - tmpfs none rw\n";
         let m = parse_mountinfo(info).unwrap();
-        assert_eq!(m[1], Mount { fstype: "fuse.portal".into(), point: "/run/user/1000/waytty-session-7/doc".into(), owner: Some(1000) });
+        assert_eq!(m[1], Mount { id: 90, fstype: "fuse.portal".into(), point: "/run/user/1000/waytty-session-7/doc".into(), owner: Some(1000) });
         assert_eq!(m[0].owner, None);
         assert_eq!(m[2].point, PathBuf::from("/run/user/1000/waytty-session-7/a b"));
         // Anything off: unknown, not "no mounts".
