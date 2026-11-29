@@ -338,12 +338,18 @@ pub fn run<G: Guest>(
 
     // Debug builds only: WAYTTY_DEBUG_PANIC_AFTER_MS=N panics N ms after the
     // child started, to test the panic hook's teardown. With
-    // WAYTTY_DEBUG_PANIC_THREADS=1, a second thread panics at the same time.
+    // WAYTTY_DEBUG_PANIC_THREADS=1, a second thread panics at the same time;
+    // with WAYTTY_DEBUG_PANIC_THREADS=other, only another thread panics (the
+    // main loop goes on).
     #[cfg(debug_assertions)]
     if let Some(ms) = std::env::var("WAYTTY_DEBUG_PANIC_AFTER_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
         use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
         handle
             .insert_source(Timer::from_duration(Duration::from_millis(ms)), |_, _, _: &mut G| -> TimeoutAction {
+                if std::env::var_os("WAYTTY_DEBUG_PANIC_THREADS").is_some_and(|v| v == "other") {
+                    std::thread::spawn(|| panic!("WAYTTY_DEBUG_PANIC_THREADS=other (not the main thread)"));
+                    return TimeoutAction::Drop;
+                }
                 if std::env::var_os("WAYTTY_DEBUG_PANIC_THREADS").is_some_and(|v| v == "1") {
                     let both = std::sync::Arc::new(std::sync::Barrier::new(2));
                     let other = both.clone();

@@ -149,11 +149,8 @@ pub fn user_message(msg: &str) {
 /// first to panic. 0: none yet.
 static PANIC_OWNER: AtomicI32 = AtomicI32::new(0);
 
-/// Set once the owner's cleanup (and its report) is complete.
-static PANIC_DONE: AtomicBool = AtomicBool::new(false);
-
-/// Other threads that panicked while the owner's cleanup ran, parked in the
-/// hook (the owner then ends the process).
+/// Other threads that panicked after the owner, parked in the hook (the
+/// owner ends the process).
 static PANIC_WAITERS: AtomicI32 = AtomicI32::new(0);
 
 /// Process group of the child, for the panic hook.
@@ -341,31 +338,28 @@ fn take_termination_signal() -> Option<i32> {
 /// removes waytty's private runtime dirs and reports the panic (in the log,
 /// and briefly on the terminal).
 ///
-/// The first thread to panic owns all of that. Another thread panicking
-/// while it runs reports its panic and parks for good: it neither skips nor
-/// races that cleanup, and once it is complete the owner ends the process
-/// (status 101, a panic's), so a parked main thread can't keep it alive. A
-/// panic once the cleanup is complete, or the owner's own again (a `Drop`
-/// while it unwinds), only reports.
+/// The first thread to panic owns all of that, and then ends the process
+/// (status 101, a panic's), whichever thread it is: the session is gone, so
+/// the main loop must not go on (after a GNOME or PipeWire thread's panic,
+/// say), and nothing unwinds into code that expects a live session. Another
+/// thread panicking while the owner's cleanup runs reports its panic and
+/// parks until the owner ends the process: it neither skips nor races that
+/// cleanup.
 pub fn install_panic_hook() {
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let me = unsafe { libc::gettid() };
         match PANIC_OWNER.compare_exchange(0, me, Ordering::SeqCst, Ordering::SeqCst) {
             Ok(_) => {}
-            Err(owner) if owner == me || PANIC_DONE.load(Ordering::SeqCst) => {
+            // The owner's cleanup panicked (Rust aborts on that anyway).
+            Err(owner) if owner == me => {
                 tracing::error!("panic: {info}");
                 prev(info);
                 return;
             }
             Err(owner) => {
-                tracing::error!("panic: {info} (the panic on thread {owner} is cleaning up; this thread waits)");
+                tracing::error!("panic: {info} (the panic on thread {owner} cleans up and ends waytty; this thread waits)");
                 PANIC_WAITERS.fetch_add(1, Ordering::SeqCst);
-                // Done meanwhile (the owner may not have seen us): go on.
-                if PANIC_DONE.load(Ordering::SeqCst) {
-                    prev(info);
-                    return;
-                }
                 loop {
                     std::thread::park();
                 }
@@ -385,11 +379,10 @@ pub fn install_panic_hook() {
         tracing::error!("panic: {info}");
         prev(info);
         user_message(&format!("waytty: panicked: {info}"));
-        PANIC_DONE.store(true, Ordering::SeqCst);
         if PANIC_WAITERS.load(Ordering::SeqCst) > 0 {
-            tracing::error!("exiting: other threads panicked too");
-            unsafe { libc::_exit(101) };
+            tracing::error!("other threads panicked too");
         }
+        unsafe { libc::_exit(101) };
     }));
 }
 
