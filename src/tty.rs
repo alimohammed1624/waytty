@@ -145,8 +145,16 @@ pub fn user_message(msg: &str) {
     }
 }
 
-/// Set by the first panic.
-static PANICKED: AtomicBool = AtomicBool::new(false);
+/// The thread (its tid) whose panic owns the panic hook's cleanup: the
+/// first to panic. 0: none yet.
+static PANIC_OWNER: AtomicI32 = AtomicI32::new(0);
+
+/// Set once the owner's cleanup (and its report) is complete.
+static PANIC_DONE: AtomicBool = AtomicBool::new(false);
+
+/// Other threads that panicked while the owner's cleanup ran, parked in the
+/// hook (the owner then ends the process).
+static PANIC_WAITERS: AtomicI32 = AtomicI32::new(0);
 
 /// Process group of the child, for the panic hook.
 pub static CHILD_PGID: AtomicI32 = AtomicI32::new(0);
@@ -325,27 +333,69 @@ fn take_termination_signal() -> Option<i32> {
 /// processes, SIGTERM, grace period, SIGKILL; allocation-free and bounded),
 /// removes waytty's private runtime dirs and reports the panic (in the log,
 /// and briefly on the terminal).
+///
+/// The first thread to panic owns all of that. Another thread panicking
+/// while it runs reports its panic and parks for good: it neither skips nor
+/// races that cleanup, and once it is complete the owner ends the process
+/// (status 101, a panic's), so a parked main thread can't keep it alive. A
+/// panic once the cleanup is complete, or the owner's own again (a `Drop`
+/// while it unwinds), only reports.
 pub fn install_panic_hook() {
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        let me = unsafe { libc::gettid() };
+        match PANIC_OWNER.compare_exchange(0, me, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => {}
+            Err(owner) if owner == me || PANIC_DONE.load(Ordering::SeqCst) => {
+                tracing::error!("panic: {info}");
+                prev(info);
+                return;
+            }
+            Err(owner) => {
+                tracing::error!("panic: {info} (the panic on thread {owner} is cleaning up; this thread waits)");
+                PANIC_WAITERS.fetch_add(1, Ordering::SeqCst);
+                // Done meanwhile (the owner may not have seen us): go on.
+                if PANIC_DONE.load(Ordering::SeqCst) {
+                    prev(info);
+                    return;
+                }
+                loop {
+                    std::thread::park();
+                }
+            }
+        }
+        #[cfg(debug_assertions)]
+        debug_panic_hold();
         restore_terminal();
-        // swap: a second panic (another thread, or during teardown) doesn't
-        // start another teardown.
         let pgid = CHILD_PGID.swap(0, Ordering::Relaxed);
         if pgid > 0 {
             crate::session::terminate_session(pgid, crate::session::TEARDOWN_GRACE, false);
         }
-        // Only the first panic: a later one may come while that one's
-        // teardown is still running.
-        if !PANICKED.swap(true, Ordering::Relaxed) {
-            // The processes are gone (or were never started). Unmounts
-            // whatever is still mounted: the watchdog's answer isn't waited
-            // for here.
-            crate::session::unmount_unless_confirmed();
-            crate::session::remove_runtime_dirs();
-        }
+        // The processes are gone (or were never started). Unmounts whatever
+        // is still mounted: the watchdog's answer isn't waited for here.
+        crate::session::unmount_unless_confirmed();
+        crate::session::remove_runtime_dirs();
         tracing::error!("panic: {info}");
         prev(info);
         user_message(&format!("waytty: panicked: {info}"));
+        PANIC_DONE.store(true, Ordering::SeqCst);
+        if PANIC_WAITERS.load(Ordering::SeqCst) > 0 {
+            tracing::error!("exiting: other threads panicked too");
+            unsafe { libc::_exit(101) };
+        }
     }));
+}
+
+/// Debug builds: with `WAYTTY_DEBUG_PANIC_THREADS=1`, the panic hook's owner
+/// waits until a second thread has entered the hook too (at most 2 s), so
+/// both panics overlap for sure.
+#[cfg(debug_assertions)]
+fn debug_panic_hold() {
+    if std::env::var_os("WAYTTY_DEBUG_PANIC_THREADS").is_none_or(|v| v != "1") {
+        return;
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while PANIC_WAITERS.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }

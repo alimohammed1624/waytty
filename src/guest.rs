@@ -287,12 +287,22 @@ pub fn run<G: Guest>(
     g.started();
 
     // Debug builds only: WAYTTY_DEBUG_PANIC_AFTER_MS=N panics N ms after the
-    // child started, to test the panic hook's teardown.
+    // child started, to test the panic hook's teardown. With
+    // WAYTTY_DEBUG_PANIC_THREADS=1, a second thread panics at the same time.
     #[cfg(debug_assertions)]
     if let Some(ms) = std::env::var("WAYTTY_DEBUG_PANIC_AFTER_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
         use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
         handle
             .insert_source(Timer::from_duration(Duration::from_millis(ms)), |_, _, _: &mut G| -> TimeoutAction {
+                if std::env::var_os("WAYTTY_DEBUG_PANIC_THREADS").is_some_and(|v| v == "1") {
+                    let both = std::sync::Arc::new(std::sync::Barrier::new(2));
+                    let other = both.clone();
+                    std::thread::spawn(move || {
+                        other.wait();
+                        panic!("WAYTTY_DEBUG_PANIC_THREADS (second thread)")
+                    });
+                    both.wait();
+                }
                 panic!("WAYTTY_DEBUG_PANIC_AFTER_MS")
             })
             .map_err(|e| anyhow::anyhow!("insert debug panic timer: {e}"))?;
