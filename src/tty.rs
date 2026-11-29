@@ -338,7 +338,9 @@ pub fn install_panic_hook() {
         // Only the first panic: a later one may come while that one's
         // teardown is still running.
         if !PANICKED.swap(true, Ordering::Relaxed) {
-            // The processes are gone (or were never started).
+            // The processes are gone (or were never started). Unmounts only
+            // if the watchdog couldn't.
+            crate::session::unmount_if_watchdog_failed();
             crate::session::remove_runtime_dirs();
         }
         tracing::error!("panic: {info}");

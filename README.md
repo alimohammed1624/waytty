@@ -487,6 +487,10 @@ tried), looks again and answers: all unmounted, some still mounted, or
 mount points unknown. Unless the answer was "all unmounted" (or waytty
 died, or panicked), it tries again when waytty's end closes, before the
 final kill: a stalled helper never keeps the session alive.
+If the watchdog is gone (killed) or doesn't answer in time (stopped, say),
+waytty kills the whole session itself, the watchdog included, and then runs
+the same bounded unmount. Those helpers are waytty's, outside the session:
+one could only outlive it if waytty died during that unmount too.
 It checks what it is given first:
 the runtime dir must be waytty's own `waytty-session-<pid>` (or the private
 `XDG_RUNTIME_DIR` waytty made; ours, 0700, not a symlink) and the cgroup
