@@ -333,7 +333,7 @@ pub fn install_panic_hook() {
         // start another teardown.
         let pgid = CHILD_PGID.swap(0, Ordering::Relaxed);
         if pgid > 0 {
-            crate::session::terminate_session(pgid, crate::session::TEARDOWN_GRACE);
+            crate::session::terminate_session(pgid, crate::session::TEARDOWN_GRACE, false);
         }
         // Only the first panic: a later one may come while that one's
         // teardown is still running.

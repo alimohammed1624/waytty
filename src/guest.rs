@@ -344,7 +344,7 @@ pub fn run<G: Guest>(
     // Stop the whole session, also when the child itself already exited:
     // desktops leave dozens of helpers behind.
     // The panic hook does the same if it finds CHILD_PGID still set.
-    let killed = session::terminate_session(pgid, session::TEARDOWN_GRACE);
+    let killed = session::terminate_session(pgid, session::TEARDOWN_GRACE, true);
     tty::CHILD_PGID.store(0, Ordering::Relaxed);
     if killed > 0 {
         tracing::warn!(count = killed, "processes ignored SIGTERM; sent SIGKILL");
