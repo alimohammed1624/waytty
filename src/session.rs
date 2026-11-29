@@ -664,7 +664,7 @@ fn runtime_dir_name(name: &[u8]) -> bool {
 /// the helper elsewhere. Then the mount points are read again; if anything
 /// at all is still mounted in it, the dir stays whole, logged (the next
 /// start tries again). If the mount points are unknown, nothing is swept at
-/// all.
+/// all; if they can't be read again, the sweep stops there.
 fn sweep_in(rt: &Path, only: Option<&str>, kind: DirKind, me: u32, read: &mut dyn FnMut() -> Option<Vec<Mount>>) {
     use std::os::unix::ffi::OsStrExt;
     let Some(mut mounts) = read() else {
@@ -780,9 +780,14 @@ fn sweep_in(rt: &Path, only: Option<&str>, kind: DirKind, me: u32, read: &mut dy
             unmount_stale(dir.as_raw_fd(), &canon, &fuse, &all);
             match read() {
                 Some(m) => mounts = m,
+                // The old ones may be wrong by now, for every dir: stop.
                 None => {
-                    tracing::warn!("leaving {} alone: mount points unknown (/proc/self/mountinfo unreadable)", path.display());
-                    continue;
+                    tracing::warn!(
+                        "stopping the sweep of {} at {}: mount points unknown (/proc/self/mountinfo unreadable)",
+                        rt.display(),
+                        path.display()
+                    );
+                    return;
                 }
             }
         }
@@ -3521,6 +3526,23 @@ mod sweep_tests {
         assert_eq!(reads, 2, "read again after unmounting, once");
         assert!(!stale.exists(), "unmounted, then removed");
         assert!(live.join("bus").exists(), "live one intact");
+        std::fs::remove_dir_all(rt).unwrap();
+    }
+
+    #[test]
+    fn unreadable_mounts_after_unmounting_stop_the_sweep() {
+        let rt = runtime("stop");
+        let uid = unsafe { libc::getuid() };
+        let (a, b) = (session_dir(&rt, dead_pid(), true), session_dir(&rt, dead_pid(), true));
+        let portal = |at: &Path| Mount { id: 0, fstype: "fuse.portal".into(), point: std::fs::canonicalize(at).unwrap().join("doc"), owner: Some(uid) };
+        let first = vec![portal(&a), portal(&b)];
+        let mut reads = 0;
+        sweep_in(&rt, None, DirKind::Session, std::process::id(), &mut || {
+            reads += 1;
+            (reads == 1).then(|| first.clone())
+        });
+        assert_eq!(reads, 2, "no further dir tried");
+        assert!(a.join("bus").exists() && b.join("bus").exists(), "nothing deleted in either");
         std::fs::remove_dir_all(rt).unwrap();
     }
 
