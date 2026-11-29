@@ -448,7 +448,10 @@ pub fn child_runtime_dir() -> anyhow::Result<PathBuf> {
     }
     created.with_context(|| format!("creating {}", rt.display()))?;
     if let Err(e) = lock_session_dir(&rt) {
-        let _ = std::fs::remove_dir_all(&rt);
+        // Its lock is free (dropped with the error), so it is stale: removed
+        // like any other, through file descriptors, never crossing a mount,
+        // and not at all if the mount points are unknown.
+        sweep_in(&base, Some(&name), std::process::id(), read_mountinfo());
         return Err(e).with_context(|| format!("locking {}", rt.display()));
     }
     register_runtime_dir(&rt);
@@ -471,6 +474,13 @@ fn lock_session_dir(rt: &Path) -> std::io::Result<()> {
         return Err(std::io::Error::last_os_error());
     }
     let lock = unsafe { OwnedFd::from_raw_fd(fd) };
+    // Debug builds: `WAYTTY_DEBUG_LOCK_FAIL=SECONDS` fails here, after that
+    // long (to test the rollback, with something put in the dir meanwhile).
+    #[cfg(debug_assertions)]
+    if let Some(secs) = std::env::var("WAYTTY_DEBUG_LOCK_FAIL").ok().and_then(|v| v.parse::<f64>().ok()) {
+        std::thread::sleep(Duration::from_secs_f64(secs));
+        return Err(std::io::Error::other("WAYTTY_DEBUG_LOCK_FAIL"));
+    }
     if unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } != 0
         || unsafe { libc::renameat(dir.as_raw_fd(), SESSION_LOCK_NEW.as_ptr(), dir.as_raw_fd(), SESSION_LOCK.as_ptr()) } != 0
     {
