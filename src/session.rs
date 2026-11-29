@@ -430,6 +430,9 @@ const SESSION_LOCK_NEW: &std::ffi::CStr = c".waytty.lock.new";
 /// This run's session lock (see `SESSION_LOCK`), open and locked (-1: none).
 /// Close-on-exec: only the watchdog inherits it.
 static SESSION_LOCK_FD: AtomicI32 = AtomicI32::new(-1);
+/// The same for this run's private `XDG_RUNTIME_DIR` (`ensure_runtime_dir`),
+/// which has a `SESSION_LOCK` too.
+static RUNTIME_LOCK_FD: AtomicI32 = AtomicI32::new(-1);
 
 /// A private runtime dir for an isolated session (and GNOME),
 /// `$XDG_RUNTIME_DIR/waytty-session-<pid>`, mode 0700, locked for the
@@ -445,24 +448,31 @@ pub fn child_runtime_dir() -> anyhow::Result<PathBuf> {
     let mut created = DirBuilder::new().mode(0o700).create(&rt);
     if created.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists) {
         // An earlier waytty's with our pid, left behind.
-        sweep_in(&base, Some(&name), std::process::id(), read_mountinfo());
+        sweep_in(&base, Some(&name), DirKind::Session, std::process::id(), read_mountinfo());
         created = DirBuilder::new().mode(0o700).create(&rt);
     }
     created.with_context(|| format!("creating {}", rt.display()))?;
-    if let Err(e) = lock_session_dir(&rt) {
-        // Its lock is free (dropped with the error), so it is stale: removed
-        // like any other, through file descriptors, never crossing a mount,
-        // and not at all if the mount points are unknown.
-        sweep_in(&base, Some(&name), std::process::id(), read_mountinfo());
-        return Err(e).with_context(|| format!("locking {}", rt.display()));
+    match lock_dir(&rt) {
+        Ok(lock) => {
+            use std::os::fd::IntoRawFd;
+            SESSION_LOCK_FD.store(lock.into_raw_fd(), Ordering::Relaxed);
+        }
+        Err(e) => {
+            // Its lock is free (dropped with the error), so it is stale:
+            // removed like any other, through file descriptors, never
+            // crossing a mount, and not at all if the mount points are
+            // unknown.
+            sweep_in(&base, Some(&name), DirKind::Session, std::process::id(), read_mountinfo());
+            return Err(e).with_context(|| format!("locking {}", rt.display()));
+        }
     }
     register_runtime_dir(&rt);
     Ok(rt)
 }
 
-/// Make the lock file in the (new, empty) session dir `rt` and lock it
-/// (see `SESSION_LOCK`).
-fn lock_session_dir(rt: &Path) -> std::io::Result<()> {
+/// Make the lock file in the (new, empty) runtime dir `rt` and lock it (see
+/// `SESSION_LOCK`). Returns it, open (close-on-exec) and locked.
+fn lock_dir(rt: &Path) -> std::io::Result<OwnedFd> {
     let dir = open_dir_at(libc::AT_FDCWD, &std::ffi::CString::new(rt.as_os_str().as_encoded_bytes())?)?;
     let fd = unsafe {
         libc::openat(
@@ -488,9 +498,7 @@ fn lock_session_dir(rt: &Path) -> std::io::Result<()> {
     {
         return Err(std::io::Error::last_os_error());
     }
-    use std::os::fd::IntoRawFd;
-    SESSION_LOCK_FD.store(lock.into_raw_fd(), Ordering::Relaxed);
-    Ok(())
+    Ok(lock)
 }
 
 /// `name` in the dir open as `at` (`AT_FDCWD`: a path), opened as a
@@ -589,28 +597,67 @@ fn check_private_runtime_dir(dir: &Path) -> Result<SessionDir, String> {
     Ok(SessionDir { path })
 }
 
-/// Remove the session runtime dirs that earlier runs, killed before they
-/// could (SIGKILL, say), left in `XDG_RUNTIME_DIR`. Run before this run
-/// makes its own (`child_runtime_dir`).
+/// Remove the runtime dirs that earlier runs, killed before they could
+/// (SIGKILL, say), left behind: session dirs in `XDG_RUNTIME_DIR`, and the
+/// private `XDG_RUNTIME_DIR`s waytty makes when there is none
+/// (`ensure_runtime_dir`) in the temp dir. Run after `ensure_runtime_dir`
+/// (this run's own is locked, so live) and before this run makes its session
+/// dir (`child_runtime_dir`).
 pub fn sweep_stale_session_dirs() {
-    let Some(rt) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from) else { return };
-    sweep_in(&rt, None, std::process::id(), read_mountinfo());
+    let mounts = read_mountinfo();
+    if let Some(rt) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from) {
+        sweep_in(&rt, None, DirKind::Session, std::process::id(), mounts.clone());
+    }
+    sweep_in(&std::env::temp_dir(), None, DirKind::Runtime, std::process::id(), mounts);
 }
 
-/// Sweep the stale session dirs in `rt` (only `only`, if given). `me`: our
-/// pid (its dir, not made yet, can only be a leftover); `mounts`: the mount
-/// points (`read_mountinfo`).
+/// What `sweep_in` sweeps.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DirKind {
+    /// Session dirs (`child_runtime_dir`), in a runtime dir of ours alone.
+    Session,
+    /// Private `XDG_RUNTIME_DIR`s (`ensure_runtime_dir`), in the temp dir,
+    /// which may be everyone's (sticky: nobody else can rename or remove
+    /// what is ours in it).
+    Runtime,
+}
+
+impl DirKind {
+    /// Whether `name` is the name of one of these dirs: with the waytty pid
+    /// it names, if any (only session dirs name one).
+    fn matches(self, name: &[u8]) -> Option<Option<u32>> {
+        match self {
+            DirKind::Session => session_dir_pid(name).map(Some),
+            DirKind::Runtime => runtime_dir_name(name).then_some(None),
+        }
+    }
+}
+
+/// Whether `name` is a private runtime dir's (`waytty-runtime-<uid>-XXXXXX`,
+/// as `mkdtemp` makes it).
+fn runtime_dir_name(name: &[u8]) -> bool {
+    let prefix = format!("waytty-runtime-{}-", unsafe { libc::getuid() });
+    name.strip_prefix(prefix.as_bytes())
+        .is_some_and(|rest| rest.len() == 6 && rest.iter().all(u8::is_ascii_alphanumeric))
+}
+
+/// Sweep the stale dirs of `kind` in `rt` (only `only`, if given). `me`: our
+/// pid (its session dir, not made yet, can only be a leftover); `mounts`:
+/// the mount points (`read_mountinfo`).
 ///
 /// A dir is live while its lock is held (see `SESSION_LOCK`), and stale once
 /// the lock can be taken: then, holding the lock, it is emptied and removed.
-/// A dir without a lock file (an older waytty's) is stale once the waytty
-/// its name names is gone. Everything goes through file descriptors opened
-/// without following symlinks: the runtime dir, the session dir (owned by
-/// us, 0700, on the runtime dir's mount), the lock file. Nothing is ever
-/// unmounted, and nothing on another mount is deleted: such a subtree stays
-/// (and so does its dir), logged. If the mount points are unknown, nothing
-/// is swept at all.
-fn sweep_in(rt: &Path, only: Option<&str>, me: u32, mounts: Option<Vec<Mount>>) {
+/// A session dir without a lock file (an older waytty's) is stale once the
+/// waytty its name names is gone; a private runtime dir without one is left
+/// alone (nothing tells whether it is live). So is a private runtime dir
+/// holding a session dir whose lock is held (a waytty run inside that
+/// session, outliving it). Everything goes through file descriptors opened
+/// without following symlinks: the parent dir (ours alone, or, for private
+/// runtime dirs, a sticky one), the dir (owned by us, 0700, on the parent's
+/// mount), the lock file. Nothing is ever unmounted, and nothing on another
+/// mount is deleted: such a subtree stays (and so does its dir), logged. If
+/// the mount points are unknown, nothing is swept at all.
+fn sweep_in(rt: &Path, only: Option<&str>, kind: DirKind, me: u32, mounts: Option<Vec<Mount>>) {
     use std::os::unix::ffi::OsStrExt;
     let Some(mounts) = mounts else {
         tracing::warn!("not sweeping {}: mount points unknown (/proc/self/mountinfo unreadable)", rt.display());
@@ -626,6 +673,9 @@ fn sweep_in(rt: &Path, only: Option<&str>, me: u32, mounts: Option<Vec<Mount>>) 
     let rt_fd = unsafe { OwnedFd::from_raw_fd(fd) };
     match fstat(rt_fd.as_raw_fd()) {
         Ok(st) if st.st_uid == uid && st.st_mode & 0o022 == 0 => {}
+        // /tmp: everyone may make entries there, but only their owner (or
+        // root) may rename or remove one, so ours stay ours.
+        Ok(st) if kind == DirKind::Runtime && st.st_mode & libc::S_ISVTX != 0 && (st.st_uid == 0 || st.st_uid == uid) => {}
         _ => {
             tracing::warn!("not sweeping {}: not ours alone", rt.display());
             return;
@@ -642,7 +692,7 @@ fn sweep_in(rt: &Path, only: Option<&str>, me: u32, mounts: Option<Vec<Mount>>) 
         },
     };
     for name in names {
-        let Some(pid) = session_dir_pid(name.to_bytes()) else { continue };
+        let Some(pid) = kind.matches(name.to_bytes()) else { continue };
         let path = canon_rt.join(OsStr::from_bytes(name.to_bytes()));
         if mounts.iter().any(|m| m.point == path) {
             tracing::warn!("leaving {} alone: a filesystem is mounted on it", path.display());
@@ -676,10 +726,12 @@ fn sweep_in(rt: &Path, only: Option<&str>, me: u32, mounts: Option<Vec<Mount>>) 
             LockState::Held => continue,
             LockState::Taken(fd) => Some(fd),
             LockState::NoFile => {
-                let gone = pid == me
-                    || i32::try_from(pid).is_ok_and(|p| {
-                        (unsafe { libc::kill(p, 0) }) != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-                    });
+                let gone = pid.is_some_and(|pid| {
+                    pid == me
+                        || i32::try_from(pid).is_ok_and(|p| {
+                            (unsafe { libc::kill(p, 0) }) != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+                        })
+                });
                 if !gone {
                     continue;
                 }
@@ -690,16 +742,26 @@ fn sweep_in(rt: &Path, only: Option<&str>, me: u32, mounts: Option<Vec<Mount>>) 
                 continue;
             }
         };
+        let by = match pid {
+            Some(pid) => format!("waytty {pid}"),
+            None => "a waytty".into(),
+        };
+        if kind == DirKind::Runtime
+            && let Some(live) = live_session_dir_in(dir.as_raw_fd())
+        {
+            tracing::warn!("leaving {} alone: {} in it is live", path.display(), live.to_string_lossy());
+            continue;
+        }
         let inner: Vec<PathBuf> = mounts.iter().filter(|m| m.point.starts_with(&path)).map(|m| m.point.clone()).collect();
         // The lock file goes last, so a dir left (half) full stays stale.
         if let Err(e) = clear_dir(dir.as_raw_fd(), &path, &inner, Some(SESSION_LOCK)) {
-            tracing::warn!("not removing {}, left behind by waytty {pid}: {e} (anything mounted in it stays)", path.display());
+            tracing::warn!("not removing {}, left behind by {by}: {e} (anything mounted in it stays)", path.display());
             continue;
         }
         unsafe { libc::unlinkat(dir.as_raw_fd(), SESSION_LOCK.as_ptr(), 0) };
         drop(dir);
         if unsafe { libc::unlinkat(rt_fd.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR) } == 0 {
-            tracing::info!("removed {}, left behind by waytty {pid}", path.display());
+            tracing::info!("removed {}, left behind by {by}", path.display());
         } else {
             let e = std::io::Error::last_os_error();
             if e.raw_os_error() != Some(libc::ENOENT) {
@@ -707,6 +769,16 @@ fn sweep_in(rt: &Path, only: Option<&str>, me: u32, mounts: Option<Vec<Mount>>) 
             }
         }
     }
+}
+
+/// The name of a session dir in the dir open as `dir` whose lock is held (or
+/// can't be checked), if there is one.
+fn live_session_dir_in(dir: libc::c_int) -> Option<std::ffi::CString> {
+    let Ok(names) = list_dir(dir) else { return Some(c"(unreadable)".to_owned()) };
+    names.into_iter().filter(|n| session_dir_pid(n.to_bytes()).is_some()).find(|n| match open_dir_at(dir, n) {
+        Ok(d) => matches!(session_lock_state(d.as_raw_fd()), LockState::Held | LockState::Unknown(_)),
+        Err(e) => !matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)),
+    })
 }
 
 /// A session dir's lock (see `SESSION_LOCK`).
@@ -1405,15 +1477,18 @@ impl Launch {
                 cmd.env_remove(var);
             }
         }
-        // The session lock goes to the watchdog alone (see `SESSION_LOCK`).
-        let lock = Some(SESSION_LOCK_FD.load(Ordering::Relaxed)).filter(|&fd| fd >= 0 && self.runtime_dir.is_some());
+        // The runtime dir locks go to the watchdog alone (see `SESSION_LOCK`):
+        // the session dir's and the private `XDG_RUNTIME_DIR`'s, if any.
+        let locks: Vec<i32> =
+            [&SESSION_LOCK_FD, &RUNTIME_LOCK_FD].iter().map(|l| l.load(Ordering::Relaxed)).filter(|&fd| fd >= 0).collect();
+        let lock_arg = locks.iter().map(i32::to_string).collect::<Vec<_>>().join(",");
         // What waytty unmounts itself should the watchdog fail (see
         // `unmount_if_watchdog_failed`).
         if let Some(dir) = self.runtime_dir.as_deref().and_then(|d| std::fs::canonicalize(d).ok()) {
             let _ = UNMOUNT_DIR.set(dir);
         }
         cmd.arg(WATCHDOG_ARG)
-            .arg(lock.map(|fd| fd.to_string()).unwrap_or_default())
+            .arg(lock_arg)
             .arg(self.runtime_dir.as_deref().map(Path::as_os_str).unwrap_or_default())
             .args(&self.argv)
             .envs(self.env.iter().map(|(k, v)| (k, v)))
@@ -1425,7 +1500,7 @@ impl Launch {
             .stderr(log.try_clone()?);
         unsafe {
             cmd.pre_exec(move || {
-                if let Some(fd) = lock {
+                for &fd in &locks {
                     libc::fcntl(fd, libc::F_SETFD, 0);
                 }
                 libc::setsid();
@@ -1453,7 +1528,7 @@ extern "C" fn forward_signal(sig: libc::c_int) {
     }
 }
 
-/// `waytty --waytty-watchdog LOCK_FD RUNTIME_DIR COMMAND...`: the session's first
+/// `waytty --waytty-watchdog LOCK_FDS RUNTIME_DIR COMMAND...`: the session's first
 /// process, in its cgroup and process group, with its link to waytty (a
 /// socket pair, see `Gate`) on stdin. A child subreaper: every process of
 /// the session that loses its parent becomes its child, so it is found by
@@ -1481,9 +1556,9 @@ extern "C" fn forward_signal(sig: libc::c_int) {
 /// still there is never guessed (from `getppid`, say: a killed parent's
 /// socket closes before its children are reparented).
 ///
-/// LOCK_FD (if not empty): the session dir's lock (see `SESSION_LOCK`),
-/// inherited, kept (close-on-exec) until it exits, so the dir counts as
-/// live while it does.
+/// LOCK_FDS (comma-separated, may be empty): the runtime dirs' locks (see
+/// `SESSION_LOCK`), inherited, kept (close-on-exec) until it exits, so the
+/// dirs count as live while it does.
 ///
 /// Nothing it is given is taken on trust: the link's other end must be its
 /// parent (waytty), RUNTIME_DIR must be that waytty's session runtime dir
@@ -1496,12 +1571,12 @@ extern "C" fn forward_signal(sig: libc::c_int) {
 pub fn watchdog(args: Vec<OsString>) -> ! {
     unsafe { libc::prctl(libc::PR_SET_NAME, c"waytty-watchdog".as_ptr()) };
     IS_WATCHDOG.store(true, Ordering::Relaxed);
-    let [lock, runtime_dir, program, rest @ ..] = &args[..] else {
-        eprintln!("waytty: {WATCHDOG_ARG} needs a lock fd, a runtime dir and a command");
+    let [locks, runtime_dir, program, rest @ ..] = &args[..] else {
+        eprintln!("waytty: {WATCHDOG_ARG} needs lock fds, a runtime dir and a command");
         std::process::exit(2);
     };
     // Kept, but never passed on.
-    if let Some(fd) = lock.to_str().and_then(|l| l.parse::<i32>().ok()).filter(|&fd| fd > 2) {
+    for fd in locks.to_str().unwrap_or_default().split(',').filter_map(|l| l.parse::<i32>().ok()).filter(|&fd| fd > 2) {
         unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
     }
     let refuse = || -> ! {
@@ -1797,9 +1872,12 @@ pub fn find_in_path(prog: &OsStr) -> Option<PathBuf> {
 }
 
 /// Make sure `XDG_RUNTIME_DIR` is usable. If it is unset (e.g. sshd without
-/// PAM), create a private 0700 directory and use it. Returns that directory,
-/// which `remove_runtime_dirs` removes on exit.
+/// PAM), create a private 0700 directory (`waytty-runtime-<uid>-XXXXXX` in
+/// the temp dir) and use it. Returns that directory, which
+/// `remove_runtime_dirs` removes on exit (the next waytty's sweep after a
+/// SIGKILL).
 pub fn ensure_runtime_dir() -> anyhow::Result<Option<PathBuf>> {
+    use std::os::unix::ffi::OsStrExt;
     if std::env::var_os("XDG_RUNTIME_DIR").is_some_and(|d| Path::new(&d).is_dir()) {
         return Ok(None);
     }
@@ -1814,9 +1892,29 @@ pub fn ensure_runtime_dir() -> anyhow::Result<Option<PathBuf>> {
     }
     template.pop();
     let dir = PathBuf::from(unsafe { OsString::from_encoded_bytes_unchecked(template) });
+    // Locked for the session's lifetime, like a session dir (see
+    // `SESSION_LOCK`): the next waytty's sweep removes it after a SIGKILL
+    // (`sweep_stale_session_dirs`), never while it lives.
+    match lock_dir(&dir) {
+        Ok(lock) => {
+            use std::os::fd::IntoRawFd;
+            RUNTIME_LOCK_FD.store(lock.into_raw_fd(), Ordering::Relaxed);
+        }
+        Err(e) => {
+            // Just made, by us alone: holds at most the lock file.
+            for f in [SESSION_LOCK, SESSION_LOCK_NEW] {
+                let _ = std::fs::remove_file(dir.join(OsStr::from_bytes(f.to_bytes())));
+            }
+            let _ = std::fs::remove_dir(&dir);
+            return Err(e).with_context(|| format!("locking {}", dir.display()));
+        }
+    }
     // Single-threaded at this point.
     unsafe { std::env::set_var("XDG_RUNTIME_DIR", &dir) };
     register_runtime_dir(&dir);
+    // Removed with the dir on exit, also when a session dir in it means
+    // only what waytty put there goes (see `remove_dirs`).
+    register_runtime_file(dir.join(OsStr::from_bytes(SESSION_LOCK.to_bytes())));
     Ok(Some(dir))
 }
 
@@ -3068,7 +3166,7 @@ mod sweep_tests {
         let open = session_dir(&rt, me + 3, true);
         std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        sweep_in(&rt, None, me, mounts());
+        sweep_in(&rt, None, DirKind::Session, me, mounts());
         assert!(live.join("pipewire/deep/file").exists() && live.join("bus").exists(), "live one intact");
         assert!(other.join("pipewire/deep/file").exists(), "other live one intact");
         assert!(!stale.exists(), "stale one gone");
@@ -3078,7 +3176,7 @@ mod sweep_tests {
 
         // Its waytty killed: its lock is free now; the next sweep takes it.
         drop(_held);
-        sweep_in(&rt, None, me, mounts());
+        sweep_in(&rt, None, DirKind::Session, me, mounts());
         assert!(!live.exists(), "swept once its lock was free");
         assert!(other.exists());
         std::fs::remove_dir_all(rt).unwrap();
@@ -3091,7 +3189,7 @@ mod sweep_tests {
         // No lock file (an older waytty): pid 1 is alive, the other is not.
         let alive = session_dir(&rt, 1, false);
         let dead = session_dir(&rt, dead_pid(), false);
-        sweep_in(&rt, None, me, mounts());
+        sweep_in(&rt, None, DirKind::Session, me, mounts());
         assert!(alive.join("bus").exists());
         assert!(!dead.exists());
         std::fs::remove_dir_all(rt).unwrap();
@@ -3103,32 +3201,99 @@ mod sweep_tests {
         // Our (injected) pid: alive, but its dir can only be a leftover.
         let me = std::process::id();
         let old = session_dir(&rt, me, false);
-        sweep_in(&rt, Some(&format!("waytty-session-{me}")), me, mounts());
+        sweep_in(&rt, Some(&format!("waytty-session-{me}")), DirKind::Session, me, mounts());
         assert!(!old.exists());
         let locked = session_dir(&rt, me, true);
-        sweep_in(&rt, None, me, mounts());
+        sweep_in(&rt, None, DirKind::Session, me, mounts());
         assert!(!locked.exists());
-        // Our own live one, locked as `lock_session_dir` does: stays.
+        // Our own live one, locked as `child_runtime_dir` does: stays.
         let d = rt.join(format!("waytty-session-{me}"));
         DirBuilder::new().mode(0o700).create(&d).unwrap();
-        lock_session_dir(&d).unwrap();
+        let lock = lock_dir(&d).unwrap();
         assert!(d.join(".waytty.lock").exists() && !d.join(".waytty.lock.new").exists());
-        sweep_in(&rt, None, me + 1, mounts());
+        sweep_in(&rt, None, DirKind::Session, me + 1, mounts());
         assert!(d.join(".waytty.lock").exists(), "held by us");
-        let fd = SESSION_LOCK_FD.swap(-1, Ordering::Relaxed);
-        unsafe { libc::close(fd) };
+        drop(lock);
         std::fs::remove_dir_all(rt).unwrap();
+    }
+
+    /// A private runtime dir (`ensure_runtime_dir`) in `root`, with some
+    /// content and a lock file if `lock`.
+    fn private_runtime(root: &Path, suffix: &str, lock: bool) -> PathBuf {
+        let d = root.join(format!("waytty-runtime-{}-{suffix}", unsafe { libc::getuid() }));
+        DirBuilder::new().mode(0o700).create(&d).unwrap();
+        std::fs::create_dir_all(d.join("dbus-1/deep")).unwrap();
+        std::fs::write(d.join("dbus-1/deep/file"), "x").unwrap();
+        std::os::unix::net::UnixListener::bind(d.join("wayland-1")).unwrap();
+        if lock {
+            std::fs::write(d.join(".waytty.lock"), "").unwrap();
+        }
+        d
+    }
+
+    #[test]
+    fn private_runtime_dirs_go_only_when_unlocked() {
+        let root = runtime("private");
+        let me = std::process::id();
+        let stale = private_runtime(&root, "aaaaaa", true);
+        // With a stale session dir in it, its lock free too.
+        let inner = session_dir(&stale, dead_pid(), true);
+        let live = private_runtime(&root, "bbbbbb", false);
+        let held = lock_dir(&live).unwrap();
+        // No lock file (an older waytty's, or one still being made).
+        let unlocked = private_runtime(&root, "cccccc", false);
+        // Stale itself, but a live session in it (a waytty run inside).
+        let nested = private_runtime(&root, "dddddd", true);
+        let nested_session = session_dir(&nested, me + 1, true);
+        let _nested_held = hold(&nested_session);
+        // Not ours to sweep: mode 0755, another uid's name, a bad name.
+        let open = private_runtime(&root, "eeeeee", true);
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let other = root.join(format!("waytty-runtime-{}-ffffff", unsafe { libc::getuid() } + 1));
+        DirBuilder::new().mode(0o700).create(&other).unwrap();
+        std::fs::write(other.join(".waytty.lock"), "").unwrap();
+        let long = private_runtime(&root, "ggggggg", true);
+        // A symlink with a matching name: never followed.
+        let target = root.join("target");
+        DirBuilder::new().mode(0o700).create(&target).unwrap();
+        std::fs::write(target.join(".waytty.lock"), "").unwrap();
+        std::os::unix::fs::symlink(&target, root.join(format!("waytty-runtime-{}-hhhhhh", unsafe { libc::getuid() }))).unwrap();
+
+        // Session dirs are not what this kind sweeps, and the reverse.
+        sweep_in(&root, None, DirKind::Session, me, mounts());
+        assert!(stale.exists(), "not a session dir");
+        sweep_in(&root, None, DirKind::Runtime, me, None);
+        assert!(stale.join("dbus-1/deep/file").exists(), "mount points unknown: nothing deleted");
+        std::fs::create_dir(stale.join("doc")).unwrap();
+        let canon = std::fs::canonicalize(&stale).unwrap();
+        sweep_in(&root, None, DirKind::Runtime, me, Some(vec![Mount { fstype: "fuse.portal".into(), point: canon.join("doc") }]));
+        assert!(stale.join("doc").exists() && stale.join(".waytty.lock").exists(), "a mount in it: never crossed, the dir stays");
+        std::fs::remove_dir(stale.join("doc")).unwrap();
+
+        sweep_in(&root, None, DirKind::Runtime, me, mounts());
+        assert!(!stale.exists() && !inner.exists(), "stale one gone, with its session dir");
+        assert!(live.join("dbus-1/deep/file").exists(), "live one intact");
+        assert!(unlocked.join("dbus-1/deep/file").exists(), "no lock file: left alone");
+        assert!(nested_session.join("bus").exists() && nested.join("wayland-1").exists(), "live session in it: left alone");
+        assert!(open.join("wayland-1").exists() && other.exists() && long.exists(), "not ours: left alone");
+        assert!(target.join(".waytty.lock").exists(), "symlink not followed");
+
+        // Its waytty killed: the next sweep takes it.
+        drop(held);
+        sweep_in(&root, None, DirKind::Runtime, me, mounts());
+        assert!(!live.exists(), "swept once its lock was free");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn unknown_mounts_delete_nothing() {
         let rt = runtime("nomounts");
         let stale = session_dir(&rt, dead_pid(), true);
-        sweep_in(&rt, None, std::process::id(), None);
+        sweep_in(&rt, None, DirKind::Session, std::process::id(), None);
         assert!(stale.join("pipewire/deep/file").exists());
         // Mounted on (by mountinfo): not even opened.
         let canon = std::fs::canonicalize(&stale).unwrap();
-        sweep_in(&rt, None, std::process::id(), Some(vec![Mount { fstype: "fuse.x".into(), point: canon.join("pipewire") }]));
+        sweep_in(&rt, None, DirKind::Session, std::process::id(), Some(vec![Mount { fstype: "fuse.x".into(), point: canon.join("pipewire") }]));
         assert!(stale.join("pipewire/deep/file").exists(), "the mounted subtree stays");
         assert!(!stale.join("bus").exists(), "the rest goes");
         assert!(stale.join(".waytty.lock").exists(), "still recognisable as stale");

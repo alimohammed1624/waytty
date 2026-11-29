@@ -555,7 +555,11 @@ and for each new client dmabuf its format, modifier and CPU read speed.
 
 If `XDG_RUNTIME_DIR` is unset (e.g. sshd without PAM), waytty creates a
 private 0700 directory in `/tmp` for its socket, removes it on exit, and puts
-the default log in `~/.local/state/waytty/` instead.
+the default log in `~/.local/state/waytty/` instead. That directory is
+locked while the session runs, like a session's private runtime dir: after
+a SIGKILL, the next waytty removes it once its lock is free, with the same
+care (ours, 0700, not a symlink, never crossing or unmounting a mount,
+nothing at all if the mount points are unknown).
 
 ## How it works
 
