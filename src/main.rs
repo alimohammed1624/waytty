@@ -31,7 +31,7 @@ use clap::{Parser as ClapParser, ValueEnum};
 use smithay::reexports::{
     calloop::{
         EventLoop,
-        signals::{Signal, Signals},
+        signals::Signal,
     },
     wayland_server::Display,
 };
@@ -350,8 +350,8 @@ fn run(cli: Cli, update_note: Option<String>, cleanup: &mut Cleanup) -> anyhow::
     // calloop delivers the signals through a signalfd; they have been
     // blocked since startup (block_signals), so a signal during the probe
     // can't kill us with the terminal left raw. They are handled once the
-    // event loop runs.
-    let signals = Signals::new(&HANDLED_SIGNALS)?;
+    // event loop runs. Dropped, they are made harmless (see QuietSignals).
+    let signals = guest::QuietSignals::new(&HANDLED_SIGNALS)?;
     tty::install_panic_hook();
 
     let tty = tty::Tty::open().context("a controlling terminal (/dev/tty) is required")?;
@@ -365,7 +365,14 @@ fn run(cli: Cli, update_note: Option<String>, cleanup: &mut Cleanup) -> anyhow::
     // Live capability probe. Never trust environment variables alone: over
     // SSH, TERM and friends say little about the terminal on the other end.
     profile::mark("session_prepared");
-    let probe = tty.probe(Duration::from_millis(cli.probe_timeout))?;
+    let probe = match tty.probe(Duration::from_millis(cli.probe_timeout)) {
+        Ok(p) => p,
+        // Stopped by a signal: 128 + it, as later on.
+        Err(tty::Interrupted(sig)) => {
+            tracing::info!("received signal {sig} during the terminal probe, exiting");
+            return Ok(128 + sig);
+        }
+    };
     profile::mark("terminal_probe");
     tracing::info!(?probe, "terminal probe");
     if cli.graphics == GraphicsMode::Auto && !probe.graphics {

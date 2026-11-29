@@ -33,7 +33,6 @@ use smithay::reexports::calloop::{
     EventLoop, Interest, LoopHandle, Mode as CMode, PostAction, RegistrationToken,
     channel::{self, Channel, Sender},
     generic::Generic,
-    signals::Signals,
     timer::{TimeoutAction, Timer},
 };
 use spa::pod::{ChoiceValue, Object, Pod, Property, Value};
@@ -886,7 +885,7 @@ impl Guest for Gnome {
 /// Run GNOME behind the terminal until it exits or the user quits.
 pub fn run(
     term: TermBackend,
-    signals: Signals,
+    signals: guest::QuietSignals,
     mut child: Command,
     gate: session::Gate,
     opts: &Options,

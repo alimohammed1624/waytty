@@ -265,7 +265,9 @@ impl Tty {
     /// Ask the terminal what it supports. Sends a kitty graphics query, a
     /// kitty keyboard query and pixel size queries, followed by DA1. Every
     /// terminal answers DA1, so its reply marks the end of the answers.
-    pub fn probe(&self, timeout: Duration) -> io::Result<Probe> {
+    /// A termination signal during it (blocked, so pending) ends it:
+    /// `Interrupted`, waytty then exits with 128 + it.
+    pub fn probe(&self, timeout: Duration) -> Result<Probe, Interrupted> {
         let mut q = kitty::query(PROBE_ID);
         q.extend_from_slice(b"\x1b[?u\x1b[14t\x1b[16t\x1b[c");
         write_all_blocking(self.output.as_raw_fd(), &q);
@@ -281,10 +283,7 @@ impl Tty {
                 break;
             }
             if let Some(sig) = take_termination_signal() {
-                return Err(io::Error::new(
-                    io::ErrorKind::Interrupted,
-                    format!("interrupted by signal {sig} during startup"),
-                ));
+                return Err(Interrupted(sig));
             }
             let mut pfd = libc::pollfd { fd: self.input.as_raw_fd(), events: libc::POLLIN, revents: 0 };
             let slice = left.as_millis().clamp(1, 50) as i32;
@@ -314,12 +313,20 @@ impl Tty {
     }
 }
 
-/// Dequeue a pending (blocked) SIGINT/SIGTERM/SIGHUP/SIGQUIT, if any.
+/// A termination signal (the number) stopped the terminal probe.
+#[derive(Debug)]
+pub struct Interrupted(pub i32);
+
+/// The termination signals waytty handles: one of them makes it quit with
+/// 128 + it.
+pub const TERMINATION_SIGNALS: [libc::c_int; 4] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT];
+
+/// Dequeue a pending (blocked) termination signal, if any.
 fn take_termination_signal() -> Option<i32> {
     unsafe {
         let mut set: libc::sigset_t = std::mem::zeroed();
         libc::sigemptyset(&mut set);
-        for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT] {
+        for sig in TERMINATION_SIGNALS {
             libc::sigaddset(&mut set, sig);
         }
         let zero = libc::timespec { tv_sec: 0, tv_nsec: 0 };

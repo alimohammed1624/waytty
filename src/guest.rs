@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use smithay::reexports::calloop::{
-    EventLoop, Interest, LoopSignal, Mode as CMode, PostAction,
+    EventLoop, EventSource, Interest, LoopSignal, Mode as CMode, Poll, PostAction, Readiness, Token, TokenFactory,
     generic::Generic,
     signals::{Signal, Signals},
 };
@@ -20,6 +20,56 @@ use crate::backend::TermBackend;
 use crate::input;
 use crate::parser::MouseAction;
 use crate::{session, tty};
+
+/// waytty's `Signals` (calloop's signalfd source; the signals are blocked
+/// from startup on), made harmless when dropped. Dropping `Signals`
+/// unblocks its signals; a termination signal still pending then (an SSH
+/// drop sends SIGHUP twice, a second Ctrl+C during teardown) would kill
+/// waytty before it removes its runtime dirs and exits with the code it
+/// already decided on. So, first, the termination signals are ignored for
+/// the rest of the process's life (pending ones are discarded with that):
+/// whichever way the event loop goes (a return, `?`), there is no window.
+pub struct QuietSignals(Signals);
+
+impl QuietSignals {
+    pub fn new(signals: &[Signal]) -> smithay::reexports::calloop::Result<QuietSignals> {
+        Signals::new(signals).map(QuietSignals)
+    }
+}
+
+impl Drop for QuietSignals {
+    fn drop(&mut self) {
+        for sig in tty::TERMINATION_SIGNALS {
+            unsafe { libc::signal(sig, libc::SIG_IGN) };
+        }
+    }
+}
+
+impl EventSource for QuietSignals {
+    type Event = <Signals as EventSource>::Event;
+    type Metadata = <Signals as EventSource>::Metadata;
+    type Ret = <Signals as EventSource>::Ret;
+    type Error = <Signals as EventSource>::Error;
+
+    fn process_events<C>(&mut self, readiness: Readiness, token: Token, callback: C) -> Result<PostAction, Self::Error>
+    where
+        C: FnMut(Self::Event, &mut Self::Metadata) -> Self::Ret,
+    {
+        self.0.process_events(readiness, token, callback)
+    }
+
+    fn register(&mut self, poll: &mut Poll, factory: &mut TokenFactory) -> smithay::reexports::calloop::Result<()> {
+        self.0.register(poll, factory)
+    }
+
+    fn reregister(&mut self, poll: &mut Poll, factory: &mut TokenFactory) -> smithay::reexports::calloop::Result<()> {
+        self.0.reregister(poll, factory)
+    }
+
+    fn unregister(&mut self, poll: &mut Poll) -> smithay::reexports::calloop::Result<()> {
+        self.0.unregister(poll)
+    }
+}
 
 /// State every guest has: the terminal and the session's lifecycle.
 pub struct Core {
@@ -183,7 +233,7 @@ fn reap_children(core: &mut Core) {
 pub fn run<G: Guest>(
     mut event_loop: EventLoop<'static, G>,
     g: &mut G,
-    signals: Signals,
+    signals: QuietSignals,
     mut child: Command,
     gate: session::Gate,
 ) -> anyhow::Result<i32> {
