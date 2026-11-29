@@ -604,10 +604,30 @@ fn check_private_runtime_dir(dir: &Path) -> Result<SessionDir, String> {
 /// (this run's own is locked, so live) and before this run makes its session
 /// dir (`child_runtime_dir`).
 pub fn sweep_stale_session_dirs() {
-    if let Some(rt) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from) {
-        sweep_in(&rt, None, DirKind::Session, std::process::id(), &mut read_mountinfo);
+    let rt = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+    sweep_dirs(rt.as_deref(), &std::env::temp_dir(), std::process::id(), &mut read_mountinfo);
+}
+
+/// Sweep session dirs in `rt`, then private runtime dirs in `tmp` (see
+/// `sweep_in`), unless the first sweep stopped: the mount points unknown
+/// stop the whole sweep.
+fn sweep_dirs(rt: Option<&Path>, tmp: &Path, me: u32, read: &mut dyn FnMut() -> Option<Vec<Mount>>) {
+    if let Some(rt) = rt
+        && sweep_in(rt, None, DirKind::Session, me, read) == Sweep::Stopped
+    {
+        return;
     }
-    sweep_in(&std::env::temp_dir(), None, DirKind::Runtime, std::process::id(), &mut read_mountinfo);
+    sweep_in(tmp, None, DirKind::Runtime, me, read);
+}
+
+/// How `sweep_in` ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sweep {
+    /// Done (or nothing to do there): other dirs may be swept.
+    Done,
+    /// The mount points are unknown (unreadable, at first or after
+    /// unmounting): nothing more is swept, anywhere.
+    Stopped,
 }
 
 /// What `sweep_in` sweeps.
@@ -664,19 +684,20 @@ fn runtime_dir_name(name: &[u8]) -> bool {
 /// the helper elsewhere. Then the mount points are read again; if anything
 /// at all is still mounted in it, the dir stays whole, logged (the next
 /// start tries again). If the mount points are unknown, nothing is swept at
-/// all; if they can't be read again, the sweep stops there.
-fn sweep_in(rt: &Path, only: Option<&str>, kind: DirKind, me: u32, read: &mut dyn FnMut() -> Option<Vec<Mount>>) {
+/// all; if they can't be read again, the sweep stops there. Either way it
+/// returns `Sweep::Stopped`: the caller sweeps nothing else either.
+fn sweep_in(rt: &Path, only: Option<&str>, kind: DirKind, me: u32, read: &mut dyn FnMut() -> Option<Vec<Mount>>) -> Sweep {
     use std::os::unix::ffi::OsStrExt;
     let Some(mut mounts) = read() else {
         tracing::warn!("not sweeping {}: mount points unknown (/proc/self/mountinfo unreadable)", rt.display());
-        return;
+        return Sweep::Stopped;
     };
     let uid = unsafe { libc::getuid() };
-    let Ok(c_rt) = std::ffi::CString::new(rt.as_os_str().as_bytes()) else { return };
+    let Ok(c_rt) = std::ffi::CString::new(rt.as_os_str().as_bytes()) else { return Sweep::Done };
     // The runtime dir itself may be a symlink (it is the user's to set).
     let fd = unsafe { libc::open(c_rt.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
     if fd < 0 {
-        return;
+        return Sweep::Done;
     }
     let rt_fd = unsafe { OwnedFd::from_raw_fd(fd) };
     match fstat(rt_fd.as_raw_fd()) {
@@ -686,17 +707,17 @@ fn sweep_in(rt: &Path, only: Option<&str>, kind: DirKind, me: u32, read: &mut dy
         Ok(st) if kind == DirKind::Runtime && st.st_mode & libc::S_ISVTX != 0 && (st.st_uid == 0 || st.st_uid == uid) => {}
         _ => {
             tracing::warn!("not sweeping {}: not ours alone", rt.display());
-            return;
+            return Sweep::Done;
         }
     }
-    let Some(rt_mount) = mount_of(rt_fd.as_raw_fd()) else { return };
+    let Some(rt_mount) = mount_of(rt_fd.as_raw_fd()) else { return Sweep::Done };
     // Mount points are canonical paths.
-    let Ok(canon_rt) = std::fs::read_link(format!("/proc/self/fd/{}", rt_fd.as_raw_fd())) else { return };
+    let Ok(canon_rt) = std::fs::read_link(format!("/proc/self/fd/{}", rt_fd.as_raw_fd())) else { return Sweep::Done };
     let names = match only {
         Some(n) => std::ffi::CString::new(n).into_iter().collect(),
         None => match list_dir(rt_fd.as_raw_fd()) {
             Ok(n) => n,
-            Err(_) => return,
+            Err(_) => return Sweep::Done,
         },
     };
     for name in names {
@@ -734,12 +755,7 @@ fn sweep_in(rt: &Path, only: Option<&str>, kind: DirKind, me: u32, read: &mut dy
             LockState::Held => continue,
             LockState::Taken(fd) => Some(fd),
             LockState::NoFile => {
-                let gone = pid.is_some_and(|pid| {
-                    pid == me
-                        || i32::try_from(pid).is_ok_and(|p| {
-                            (unsafe { libc::kill(p, 0) }) != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-                        })
-                });
+                let gone = pid.is_some_and(|pid| pid == me || pid_gone(pid));
                 if !gone {
                     continue;
                 }
@@ -787,7 +803,7 @@ fn sweep_in(rt: &Path, only: Option<&str>, kind: DirKind, me: u32, read: &mut dy
                         rt.display(),
                         path.display()
                     );
-                    return;
+                    return Sweep::Stopped;
                 }
             }
         }
@@ -813,6 +829,14 @@ fn sweep_in(rt: &Path, only: Option<&str>, kind: DirKind, me: u32, read: &mut dy
             }
         }
     }
+    Sweep::Done
+}
+
+/// Whether no process `pid` exists.
+fn pid_gone(pid: u32) -> bool {
+    i32::try_from(pid).is_ok_and(|p| {
+        (unsafe { libc::kill(p, 0) }) != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    })
 }
 
 /// The name of a session dir in the dir open as `dir` whose lock is held (or
@@ -3508,7 +3532,7 @@ mod sweep_tests {
     fn unknown_mounts_delete_nothing() {
         let rt = runtime("nomounts");
         let stale = session_dir(&rt, fake_pid(5), true);
-        sweep_in(&rt, None, DirKind::Session, std::process::id(), &mut fixed(None));
+        assert_eq!(sweep_in(&rt, None, DirKind::Session, std::process::id(), &mut fixed(None)), Sweep::Stopped);
         assert!(stale.join("pipewire/deep/file").exists());
         // Something still mounted in it (another uid's FUSE filesystem: not
         // ours to unmount): the dir stays whole.
@@ -3569,13 +3593,47 @@ mod sweep_tests {
         let portal = |at: &Path| Mount { id: 0, fstype: "fuse.portal".into(), point: std::fs::canonicalize(at).unwrap().join("doc"), owner: Some(uid) };
         let first = vec![portal(&a), portal(&b)];
         let mut reads = 0;
-        sweep_in(&rt, None, DirKind::Session, std::process::id(), &mut || {
+        let how = sweep_in(&rt, None, DirKind::Session, std::process::id(), &mut || {
             reads += 1;
             (reads == 1).then(|| first.clone())
         });
+        assert_eq!(how, Sweep::Stopped);
         assert_eq!(reads, 2, "no further dir tried");
         assert!(a.join("bus").exists() && b.join("bus").exists(), "nothing deleted in either");
         std::fs::remove_dir_all(rt).unwrap();
+    }
+
+    /// Mount points that can't be read again while sweeping session dirs
+    /// stop the private runtime dirs' sweep too; unknown from the start,
+    /// they stop it as well.
+    #[test]
+    fn a_stopped_sweep_stops_both_scans() {
+        let (rt, tmp) = (runtime("both-rt"), runtime("both-tmp"));
+        let uid = unsafe { libc::getuid() };
+        let session = session_dir(&rt, fake_pid(20), true);
+        let private = private_runtime(&tmp, "zzzzzz", true);
+        let fuse = vec![Mount { id: 0, fstype: "fuse.portal".into(), point: std::fs::canonicalize(&session).unwrap().join("doc"), owner: Some(uid) }];
+        let mut reads = 0;
+        sweep_dirs(Some(&rt), &tmp, std::process::id(), &mut || {
+            reads += 1;
+            (reads == 1).then(|| fuse.clone())
+        });
+        assert_eq!(reads, 2, "the temp dir's scan never read the mount points");
+        assert!(session.join("bus").exists() && private.join("wayland-1").exists(), "nothing deleted in either");
+        let mut reads = 0;
+        sweep_dirs(Some(&rt), &tmp, std::process::id(), &mut || {
+            reads += 1;
+            None
+        });
+        assert_eq!(reads, 1, "unknown from the start: the temp dir isn't scanned");
+        assert!(private.join("wayland-1").exists());
+        // Known: both go (the session dir's lock was taken by the first).
+        let swept = swept_once_free(&[&session, &private], || {
+            sweep_dirs(Some(&rt), &tmp, std::process::id(), &mut fixed(mounts()));
+        });
+        assert!(swept);
+        std::fs::remove_dir_all(rt).unwrap();
+        std::fs::remove_dir_all(tmp).unwrap();
     }
 
     #[test]
