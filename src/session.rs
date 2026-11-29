@@ -147,8 +147,10 @@ pub struct Launch {
     pub env: Vec<(OsString, OsString)>,
     /// Private XDG dirs, session bus and runtime dir.
     pub isolate: bool,
-    /// The session's private runtime dir, if it has one: the watchdog
-    /// unmounts the FUSE filesystems left there if waytty dies.
+    /// The session's private runtime dir, if it has one (its session dir,
+    /// else the private `XDG_RUNTIME_DIR` waytty made, see
+    /// `ensure_runtime_dir`): the watchdog unmounts the FUSE filesystems
+    /// left there.
     pub runtime_dir: Option<PathBuf>,
 }
 
@@ -568,6 +570,25 @@ fn check_session_dir(dir: &Path, user_rt: Option<&Path>, pid: Option<u32>) -> Re
     Ok(SessionDir { path })
 }
 
+/// Check that `dir` is a private `XDG_RUNTIME_DIR` waytty made
+/// (`ensure_runtime_dir`): named `waytty-runtime-<uid>-XXXXXX`, a real dir
+/// (not a symlink), ours, mode 0700.
+fn check_private_runtime_dir(dir: &Path) -> Result<SessionDir, String> {
+    use std::os::unix::fs::MetadataExt;
+    let uid = unsafe { libc::getuid() };
+    let name = dir.file_name().and_then(OsStr::to_str).ok_or("no name")?;
+    if !name.strip_prefix(&format!("waytty-runtime-{uid}-")).is_some_and(|rest| rest.len() == 6) {
+        return Err("not a private runtime dir name".into());
+    }
+    let parent = dir.parent().ok_or("no parent")?;
+    let path = std::fs::canonicalize(parent).map_err(|e| format!("{}: {e}", parent.display()))?.join(name);
+    let m = std::fs::symlink_metadata(&path).map_err(|e| format!("{e}"))?;
+    if !m.file_type().is_dir() || m.uid() != uid || m.mode() & 0o7777 != 0o700 {
+        return Err("not a directory of ours with 0700".into());
+    }
+    Ok(SessionDir { path })
+}
+
 /// Remove the session runtime dirs that earlier runs, killed before they
 /// could (SIGKILL, say), left in `XDG_RUNTIME_DIR`. Run before this run
 /// makes its own (`child_runtime_dir`).
@@ -752,8 +773,9 @@ pub fn register_runtime_file(file: PathBuf) {
 }
 
 /// Remove the runtime dirs waytty created. Call only once the session's
-/// processes are gone. Allocates (and may run `fusermount`): in the panic
-/// hook it runs after teardown, like the panic message itself.
+/// processes are gone (and the watchdog has unmounted what it could).
+/// Allocates: in the panic hook it runs after teardown, like the panic
+/// message itself.
 pub fn remove_runtime_dirs() {
     let (dirs, files) = match RUNTIME_DIRS.try_lock() {
         Ok(mut d) => std::mem::take(&mut *d),
@@ -794,7 +816,8 @@ fn remove_dirs(dirs: &[RuntimeDir], files: &[PathBuf]) {
             }
         };
         let ok = if inner.is_empty() {
-            unmount_fuse_under(&d.path);
+            // Never unmounts: the watchdog did (see `watchdog`); a FUSE
+            // filesystem still mounted stays, and so does the dir.
             empty_session_dir(&fd, &d.path)
         } else {
             // Only what waytty put there.
@@ -1104,20 +1127,59 @@ fn run_bounded(prog: &OsStr, args: &[&OsStr], limit: Duration) -> Option<bool> {
     }
 }
 
-/// Lazily unmount the FUSE filesystems under `dir` that portal and gvfs
-/// daemons may have left there (their daemons may still be running, or be
-/// gone and the mounts disconnected). Other mounts are left alone (only
+/// What unmounting found (see `LINK_UNMOUNT`): no FUSE filesystem is left
+/// in the session dir, some are, or which ones are can't be known.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Unmounted {
+    All,
+    Remain,
+    Unknown,
+}
+
+impl Unmounted {
+    fn byte(self) -> u8 {
+        match self {
+            Unmounted::All => b'a',
+            Unmounted::Remain => b's',
+            Unmounted::Unknown => b'?',
+        }
+    }
+
+    fn from_byte(b: u8) -> Unmounted {
+        match b {
+            b'a' => Unmounted::All,
+            b's' => Unmounted::Remain,
+            _ => Unmounted::Unknown,
+        }
+    }
+}
+
+/// Lazily unmount the FUSE filesystems under `dir` (a canonical session
+/// dir) that portal and gvfs daemons may have left there (their daemons may
+/// still be running, or be gone and the mounts disconnected), then look
+/// again: what is left is the result. Other mounts are left alone (only
 /// FUSE ones are the user's to unmount); `clear_dir` never crosses them.
-/// Call only once the session is killed. Bounded: each helper gets
-/// `UNMOUNT_HELPER_LIMIT`, all of them `UNMOUNT_LIMIT`.
-fn unmount_fuse_under(dir: &Path) {
-    // Mount points in mountinfo are canonical paths: `dir` may not be.
-    let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-    let Some(mounts) = fuse_mounts_under(&dir) else {
-        eprintln!("waytty: not unmounting anything in {}: mount points unknown", dir.display());
-        return;
+/// The watchdog's alone (see `watchdog`): the helpers it starts are in the
+/// session's cgroup and process group, so nothing outlives the session.
+/// Call only once the rest of the session is killed. Bounded: each helper
+/// gets `UNMOUNT_HELPER_LIMIT`, all of them `UNMOUNT_LIMIT`.
+fn unmount_fuse_under(dir: &Path) -> Unmounted {
+    let Some(mounts) = fuse_mounts_under(dir) else {
+        eprintln!("waytty-watchdog: not unmounting anything in {}: mount points unknown", dir.display());
+        return Unmounted::Unknown;
     };
+    if mounts.is_empty() {
+        return Unmounted::All;
+    }
     unmount_fuse(&mounts);
+    match fuse_mounts_under(dir) {
+        Some(left) if left.is_empty() => Unmounted::All,
+        Some(left) => {
+            eprintln!("waytty-watchdog: {} FUSE filesystem(s) still mounted in {}", left.len(), dir.display());
+            Unmounted::Remain
+        }
+        None => Unmounted::Unknown,
+    }
 }
 
 /// Unmount `mounts` (FUSE mount points), bounded (see `unmount_fuse_under`).
@@ -1125,16 +1187,21 @@ fn unmount_fuse(mounts: &[PathBuf]) {
     #[allow(unused_mut)]
     let mut tries: Vec<(&OsStr, &[&str])> =
         vec![("fusermount3".as_ref(), &["-u", "-z"]), ("fusermount".as_ref(), &["-u", "-z"]), ("umount".as_ref(), &["-l"])];
+    // Debug builds: `WAYTTY_DEBUG_UNMOUNT_HELPER_TIMES=N` tries the debug
+    // helper N times (default 1) before the real ones: past the budget.
     #[cfg(debug_assertions)]
     if let Some(p) = debug_path("WAYTTY_DEBUG_UNMOUNT_HELPER") {
-        tries.insert(0, (p.as_os_str(), &["-u", "-z"]));
+        let times = std::env::var("WAYTTY_DEBUG_UNMOUNT_HELPER_TIMES").ok().and_then(|n| n.parse().ok()).unwrap_or(1);
+        for _ in 0..times {
+            tries.insert(0, (p.as_os_str(), &["-u", "-z"]));
+        }
     }
     let deadline = Instant::now() + UNMOUNT_LIMIT;
     'mounts: for mp in mounts {
         for (prog, args) in tries.iter() {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                eprintln!("waytty: out of time unmounting; leaving {} and the rest mounted", mp.display());
+                eprintln!("waytty-watchdog: out of time unmounting; leaving {} and the rest mounted", mp.display());
                 return;
             }
             let mut argv: Vec<&OsStr> = args.iter().map(|a| a.as_ref()).collect();
@@ -1143,10 +1210,10 @@ fn unmount_fuse(mounts: &[PathBuf]) {
                 Some(true) => continue 'mounts,
                 Some(false) => {}
                 // The next one may still manage, time permitting.
-                None => eprintln!("waytty: {} {} timed out; killed it", prog.to_string_lossy(), mp.display()),
+                None => eprintln!("waytty-watchdog: {} {} timed out; killed it", prog.to_string_lossy(), mp.display()),
             }
         }
-        eprintln!("waytty: couldn't unmount {}", mp.display());
+        eprintln!("waytty-watchdog: couldn't unmount {}", mp.display());
     }
 }
 
@@ -1181,17 +1248,26 @@ const GATE_NO_CGROUP: u8 = b'p';
 /// The watchdog's message when the command exited, followed by one byte:
 /// its exit status (128 + the signal if it was killed).
 const LINK_EXITED: u8 = b'x';
-/// waytty's one message on the link, right before it closes it: it has
-/// unmounted the session's FUSE filesystems itself (everything but the
-/// watchdog already stopped), so the watchdog only has to kill. At an end
-/// of file without it (waytty killed, or its panic hook), the watchdog
-/// unmounts them itself.
-const LINK_UNMOUNTED: u8 = b'u';
+/// waytty's one message on the link, during a normal teardown once
+/// everything but the watchdog is stopped: kill whatever else is left and
+/// unmount the session's FUSE filesystems now. The watchdog does (helpers
+/// in the session, bounded: see `unmount_fuse_under`) and answers with
+/// `LINK_UNMOUNT_RESULT`, then one byte: what is left (`Unmounted`, as it
+/// looked again). Only waytty ever unmounts nothing: the watchdog alone
+/// starts helpers, and it alone says whether the mounts are gone. Unless
+/// that unmount left nothing, it tries again at the link's end of file.
+const LINK_UNMOUNT: u8 = b'm';
+const LINK_UNMOUNT_RESULT: u8 = b'r';
+
+/// How long waytty waits for `LINK_UNMOUNT_RESULT`: the watchdog first
+/// kills what is left (a second at most), then unmounts (`UNMOUNT_LIMIT`,
+/// plus killing the last helper).
+const UNMOUNT_REPLY_LIMIT: Duration = Duration::from_secs(2).saturating_add(UNMOUNT_LIMIT);
 
 /// waytty's end of the link to the watchdog once the gate is open (-1:
 /// none). It stays open until teardown is over (`terminate_session` closes
-/// it): its end of file tells the watchdog to stop whatever is left, and
-/// whether to unmount first (see `LINK_UNMOUNTED`).
+/// it): its end of file tells the watchdog to stop whatever is left,
+/// unmounting first unless it already did (see `LINK_UNMOUNT`).
 static LINK: AtomicI32 = AtomicI32::new(-1);
 
 /// Holds the spawned child, the watchdog, before it runs anything, so it
@@ -1344,14 +1420,18 @@ extern "C" fn forward_signal(sig: libc::c_int) {
 /// itself included, through its cgroup's `cgroup.kill`; without a cgroup,
 /// every process of its process group, every descendant (orphans included,
 /// see above) and every process carrying the session tag (see
-/// `SESSION_TAG_VAR`). After a normal teardown, nothing is left. Unless
-/// waytty said it unmounted them (`LINK_UNMOUNTED`, sent right before its
-/// end of file), the FUSE filesystems in RUNTIME_DIR (if not empty) are
-/// lazily unmounted, but only once everything else is killed, and bounded
-/// (see `unmount_fuse_under`): a stalled helper never keeps the session
-/// alive. Whether waytty is still there is never guessed (from `getppid`,
-/// say: a killed parent's socket closes before its children are
-/// reparented).
+/// `SESSION_TAG_VAR`). After a normal teardown, nothing is left.
+///
+/// It alone unmounts the FUSE filesystems in RUNTIME_DIR (if not empty):
+/// when waytty asks (`LINK_UNMOUNT`, normal teardown), answering what is
+/// left, and at the end of file unless an unmount already left nothing
+/// (waytty killed, its panic hook, or that unmount failed). Always once
+/// everything else is killed, and bounded (see `unmount_fuse_under`): a
+/// stalled helper never keeps the session alive. The helpers are its
+/// children: in the session's cgroup (`cgroup.kill` takes them) or process
+/// group (killed with it), whatever happens to waytty. Whether waytty is
+/// still there is never guessed (from `getppid`, say: a killed parent's
+/// socket closes before its children are reparented).
 ///
 /// LOCK_FD (if not empty): the session dir's lock (see `SESSION_LOCK`),
 /// inherited, kept (close-on-exec) until it exits, so the dir counts as
@@ -1393,9 +1473,11 @@ pub fn watchdog(args: Vec<OsString>) -> ! {
     if peer != 0 || cred.pid != waytty || cred.uid != unsafe { libc::getuid() } {
         refuse();
     }
+    let runtime_dir_arg_empty = runtime_dir.is_empty();
     let runtime_dir = (!runtime_dir.is_empty()).then(|| Path::new(runtime_dir)).and_then(|d| {
         let user_rt = initial_env(waytty, "XDG_RUNTIME_DIR");
         check_session_dir(d, user_rt.as_deref(), Some(waytty as u32))
+            .or_else(|e| check_private_runtime_dir(d).map_err(|e2| format!("{e}; {e2}")))
             .inspect_err(|e| eprintln!("waytty-watchdog: won't unmount anything in {}: {e}", d.display()))
             .ok()
     });
@@ -1469,24 +1551,59 @@ pub fn watchdog(args: Vec<OsString>) -> ! {
         libc::sigaddset(&mut set, libc::SIGCHLD);
         libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
     }
-    // Past the gate, waytty only ever sends `LINK_UNMOUNTED`: wait for the
-    // link's end, reaping the command (reported) and orphans (not) meanwhile.
-    // ECONNRESET (waytty closed its end with our exit report unread) comes
-    // once, before what waytty sent: read on.
-    let mut unmounted = false;
-    let mut link_closed = || loop {
-        let mut b = 0u8;
-        let n = unsafe { libc::recv(link, (&raw mut b).cast(), 1, libc::MSG_DONTWAIT) };
-        match n {
-            0 => return true,
-            1 => unmounted |= b == LINK_UNMOUNTED,
-            _ => match std::io::Error::last_os_error().raw_os_error() {
-                Some(libc::EAGAIN | libc::EINTR) => return false,
-                Some(libc::ECONNRESET) => {}
-                _ => return true,
-            },
+    let pgid = unsafe { libc::getpgrp() };
+    let since = read_stat(std::process::id() as i32).map_or(0, |s| s.3);
+    // Everyone but us, killed: with cgroup.procs (cgroup.kill would take us
+    // too); without a cgroup (or `use_cg` false), as teardown's scan finds
+    // them. Our own unmount helpers included (none runs meanwhile).
+    let kill_rest = |use_cg: bool| {
+        if let Some((_, procs)) = cg.as_ref().filter(|_| use_cg) {
+            for _ in 0..50 {
+                reap_all();
+                if cg_signal(procs.as_raw_fd(), libc::SIGKILL, 0).is_some_and(|(n, _)| n == 0) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            return;
+        }
+        let mut procs = SCAN.lock().unwrap_or_else(|p| p.into_inner());
+        for _ in 0..50 {
+            reap_all();
+            let mut found = 0;
+            let scanned = scan_session(pgid, tag.as_deref(), since, &mut procs[..], |p| {
+                unsafe { libc::kill(p, libc::SIGKILL) };
+                found += 1;
+            });
+            let complete = match scanned {
+                Some((n, complete)) => {
+                    for p in procs[..n].iter().filter(|p| p.member) {
+                        unsafe { libc::kill(p.pid, libc::SIGKILL) };
+                        found += 1;
+                    }
+                    complete
+                }
+                None => false,
+            };
+            if complete && found == 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
         }
     };
+    // What is left of the FUSE filesystems; nothing to do without a session
+    // dir, unknown with one that didn't check out.
+    let unmount = || match &runtime_dir {
+        Some(d) => unmount_fuse_under(&d.path),
+        None if runtime_dir_arg_empty => Unmounted::All,
+        None => Unmounted::Unknown,
+    };
+    // Past the gate, waytty only ever sends `LINK_UNMOUNT`: wait for the
+    // link's end, reaping the command (reported) and orphans (not), and
+    // unmounting when asked, meanwhile. ECONNRESET (waytty closed its end
+    // with our exit report unread) comes once, before what waytty sent:
+    // read on.
+    let mut unmounted = false;
     loop {
         loop {
             let mut status = 0;
@@ -1505,7 +1622,32 @@ pub fn watchdog(args: Vec<OsString>) -> ! {
                 });
             }
         }
-        if link_closed() {
+        let mut asked = false;
+        let closed = loop {
+            let mut b = 0u8;
+            let n = unsafe { libc::recv(link, (&raw mut b).cast(), 1, libc::MSG_DONTWAIT) };
+            match n {
+                0 => break true,
+                1 => asked |= b == LINK_UNMOUNT,
+                _ => match std::io::Error::last_os_error().raw_os_error() {
+                    Some(libc::EAGAIN | libc::EINTR) => break false,
+                    Some(libc::ECONNRESET) => {}
+                    _ => break true,
+                },
+            }
+        };
+        // Also if waytty is gone since it asked: then the end of file below
+        // needs no second try if this one left nothing.
+        if asked {
+            eprintln!("waytty-watchdog: waytty asked to unmount; stopping the rest of the session first");
+            kill_rest(true);
+            let result = unmount();
+            eprintln!("waytty-watchdog: unmount result: {result:?}");
+            unmounted |= result == Unmounted::All;
+            let msg = [LINK_UNMOUNT_RESULT, result.byte()];
+            unsafe { libc::send(link, msg.as_ptr().cast(), msg.len(), libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT) };
+        }
+        if closed {
             break;
         }
         let mut pfd = libc::pollfd { fd: link, events: libc::POLLIN, revents: 0 };
@@ -1515,62 +1657,26 @@ pub fn watchdog(args: Vec<OsString>) -> ! {
             libc::ppoll(&mut pfd, 1, std::ptr::null(), &unblocked);
         }
     }
-    // The data before the end of file is all read: `unmounted` is final.
-    let unmounted = unmounted;
     eprintln!(
-        "waytty-watchdog: waytty is {}; stopping whatever is left of the session",
-        if unmounted { "done and unmounted" } else { "gone, or left the unmount to us" }
+        "waytty-watchdog: waytty is done or gone; stopping whatever is left of the session{}",
+        if unmounted { "" } else { " (unmounting first)" }
     );
-    // Unless waytty unmounted them: we do, once the rest is killed.
-    let mut fuse = runtime_dir.filter(|_| !unmounted).and_then(|d| fuse_mounts_under(&d.path)).filter(|m| !m.is_empty());
-    if let Some((kill, procs)) = cg {
-        if let Some(mounts) = fuse.take() {
-            // Everyone but us first, with cgroup.procs (cgroup.kill would
-            // take us too), then the bounded unmount.
-            for _ in 0..50 {
-                reap_all();
-                if cg_signal(procs.as_raw_fd(), libc::SIGKILL, 0).is_some_and(|(n, _)| n == 0) {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            unmount_fuse(&mounts);
-        }
-        if unsafe { libc::write(kill.as_raw_fd(), b"1".as_ptr().cast(), 1) } == 1 {
-            // Killed with the rest of the cgroup.
-            loop {
-                unsafe { libc::pause() };
-            }
+    // Unless an unmount already left nothing: again, once the rest is killed.
+    if !unmounted {
+        kill_rest(true);
+        let result = unmount();
+        eprintln!("waytty-watchdog: unmount result: {result:?}");
+    }
+    if let Some((kill, _)) = &cg
+        && unsafe { libc::write(kill.as_raw_fd(), b"1".as_ptr().cast(), 1) } == 1
+    {
+        // Killed with the rest of the cgroup.
+        loop {
+            unsafe { libc::pause() };
         }
     }
-    let pgid = unsafe { libc::getpgrp() };
-    let since = read_stat(std::process::id() as i32).map_or(0, |s| s.3);
-    let mut procs = SCAN.lock().unwrap_or_else(|p| p.into_inner());
-    for _ in 0..50 {
-        reap_all();
-        let mut found = 0;
-        let scanned = scan_session(pgid, tag.as_deref(), since, &mut procs[..], |p| {
-            unsafe { libc::kill(p, libc::SIGKILL) };
-            found += 1;
-        });
-        let complete = match scanned {
-            Some((n, complete)) => {
-                for p in procs[..n].iter().filter(|p| p.member) {
-                    unsafe { libc::kill(p.pid, libc::SIGKILL) };
-                    found += 1;
-                }
-                complete
-            }
-            None => false,
-        };
-        if complete && found == 0 {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    if let Some(mounts) = fuse {
-        unmount_fuse(&mounts);
-    }
+    // No cgroup (or cgroup.kill failed): the scan, then the process group.
+    kill_rest(false);
     unsafe { libc::kill(-pgid, libc::SIGKILL) };
     std::process::exit(137);
 }
@@ -2388,34 +2494,50 @@ fn signal_session(pgid: i32, sig: i32, procs: Option<&mut [Proc]>, spare: i32) -
 
 /// Close waytty's end of the link to the watchdog (see `LINK`): the
 /// watchdog then stops whatever is left of the session, itself included,
-/// after unmounting its FUSE filesystems unless `unmounted` (then waytty
-/// says it did, see `LINK_UNMOUNTED`). Returns whether it was open.
-fn close_link(unmounted: bool) -> bool {
+/// unmounting its FUSE filesystems first unless its last unmount left
+/// nothing. Returns whether it was open. Allocation-free.
+fn close_link() -> bool {
     let fd = LINK.swap(-1, Ordering::Relaxed);
     if fd < 0 {
         return false;
-    }
-    if unmounted {
-        let msg = [LINK_UNMOUNTED];
-        unsafe { libc::send(fd, msg.as_ptr().cast(), msg.len(), libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT) };
     }
     unsafe { libc::close(fd) };
     true
 }
 
-/// Lazily unmount the FUSE filesystems in the session runtime dirs (those
-/// holding no other registered dir, as in `remove_dirs`) that are still the
-/// ones waytty created. Bounded (see `unmount_fuse_under`). Allocates.
-fn unmount_session_dirs() {
-    let dirs = match RUNTIME_DIRS.try_lock() {
-        Ok(d) => d.0.clone(),
-        Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner().0.clone(),
-        Err(std::sync::TryLockError::WouldBlock) => return,
-    };
-    for d in dirs.iter().filter(|d| !dirs.iter().any(|c| c.path.parent() == Some(d.path.as_path()))) {
-        if let Ok(Some(_fd)) = open_verified(d) {
-            unmount_fuse_under(&d.path);
+/// Ask the watchdog to unmount the session's FUSE filesystems (see
+/// `LINK_UNMOUNT`) and wait for its answer, at most `UNMOUNT_REPLY_LIMIT`.
+/// `None`: no answer (the watchdog is gone, or out of time). Call once
+/// everything but the watchdog is stopped. Allocation-free.
+fn request_unmount() -> Option<Unmounted> {
+    let fd = LINK.load(Ordering::Relaxed);
+    if fd < 0 {
+        return None;
+    }
+    let msg = [LINK_UNMOUNT];
+    if unsafe { libc::send(fd, msg.as_ptr().cast(), msg.len(), libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT) } != 1 {
+        return None;
+    }
+    let deadline = Instant::now() + UNMOUNT_REPLY_LIMIT;
+    loop {
+        let mut buf = [0u8; 16];
+        let n = unsafe { libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), libc::MSG_DONTWAIT) };
+        if n >= 2 && buf[0] == LINK_UNMOUNT_RESULT {
+            return Some(Unmounted::from_byte(buf[1]));
         }
+        if n > 0 {
+            // The command's exit report, read too late: not ours.
+            continue;
+        }
+        if n == 0 || !matches!(std::io::Error::last_os_error().raw_os_error(), Some(libc::EAGAIN | libc::EINTR)) {
+            return None;
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return None;
+        }
+        let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+        unsafe { libc::poll(&mut pfd, 1, left.as_millis().clamp(1, i32::MAX as u128) as i32) };
     }
 }
 
@@ -2440,12 +2562,14 @@ fn unmount_session_dirs() {
 /// The child itself is always in its process group: it is a session leader
 /// (`setsid`), which can't change its process group.
 ///
-/// With `unmount` (a normal exit), once everything but the watchdog is gone
-/// (past `grace`, killed, but the watchdog), waytty unmounts the session's
-/// FUSE filesystems itself and tells the watchdog so before closing the
-/// link (see `LINK_UNMOUNTED`); killed before that, the watchdog does it.
-/// Without (the panic hook), the watchdog always does it, and gets the time
-/// for it.
+/// waytty never unmounts anything itself: the watchdog does, with helpers
+/// inside the session (see `watchdog`). With `unmount` (a normal exit),
+/// once everything but the watchdog is gone (past `grace`, killed, but the
+/// watchdog), waytty asks it to and waits (bounded) for its answer (see
+/// `LINK_UNMOUNT`); killed meanwhile, the watchdog goes on all the same.
+/// Without (the panic hook), it only closes the link: the watchdog unmounts
+/// at its end of file, and gets the time for it. So does it whenever its
+/// answer wasn't that nothing is left.
 ///
 /// Also runs from the panic hook (without `unmount`): no allocation, no
 /// logging, bounded time. If another teardown holds the scan buffer (a
@@ -2453,7 +2577,7 @@ fn unmount_session_dirs() {
 /// signalled.
 pub fn terminate_session(pgid: i32, grace: Duration, unmount: bool) -> usize {
     if pgid <= 0 {
-        close_link(false);
+        close_link();
         return 0;
     }
     let killed = match SCAN.try_lock() {
@@ -2498,13 +2622,24 @@ fn stop_session(pgid: i32, grace: Duration, mut procs: Option<&mut [Proc]>, unmo
             }
         }
     }
-    if unmount {
-        unmount_session_dirs();
-    }
+    // Only an answer that nothing is left counts: no answer, a failed
+    // unmount or unknown mounts get the watchdog's second try below.
+    let unmounted = unmount && {
+        let result = request_unmount();
+        if result != Some(Unmounted::All) {
+            let why = match result {
+                Some(Unmounted::Remain) => "some FUSE filesystems are still mounted",
+                Some(_) => "the mount points are unknown",
+                None => "no answer from the watchdog",
+            };
+            tracing::warn!("unmounting the session's FUSE filesystems: {why}; the watchdog tries again");
+        }
+        result == Some(Unmounted::All)
+    };
     // The watchdog kills whatever is left, then itself; it unmounts first
-    // (bounded) unless we did.
-    let open = close_link(unmount);
-    let time = if open && !unmount { Duration::from_secs(3) + UNMOUNT_LIMIT } else { Duration::from_secs(2) };
+    // (bounded) unless its unmount left nothing.
+    let open = close_link();
+    let time = if open && !unmounted { Duration::from_secs(3) + UNMOUNT_LIMIT } else { Duration::from_secs(2) };
     if done(&wait(&mut round, 0, time, Duration::from_millis(20))) {
         return killed;
     }
@@ -2933,6 +3068,15 @@ mod mountinfo_tests {
         assert!(tmp.join("keep/mnt/inside/file").exists(), "the mount is untouched");
         assert!(!tmp.join("keep/sibling").exists() && !tmp.join("gone").exists(), "the rest is gone");
         std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn unmount_results_round_trip() {
+        for r in [Unmounted::All, Unmounted::Remain, Unmounted::Unknown] {
+            assert_eq!(Unmounted::from_byte(r.byte()), r);
+        }
+        // Anything else is no claim that the mounts are gone.
+        assert_eq!(Unmounted::from_byte(b'u'), Unmounted::Unknown);
     }
 
     #[test]

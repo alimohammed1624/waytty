@@ -408,7 +408,7 @@ fn run(cli: Cli, update_note: Option<String>, cleanup: &mut Cleanup) -> anyhow::
     let setup = term.tty.setup_modes(kitty_kbd, term.image_id);
     term.writer.push(setup);
 
-    launch.runtime_dir = cleanup.child_runtime.clone();
+    launch.runtime_dir = cleanup.child_runtime.clone().or_else(|| cleanup.private_runtime.clone());
     let (mut child, gate) = launch.command(&child_log)?;
     if desktop == Some(Desktop::Gnome) {
         return gnome::run(term, signals, child, gate, &gnome_opts);
