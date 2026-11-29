@@ -448,7 +448,7 @@ pub fn child_runtime_dir() -> anyhow::Result<PathBuf> {
     let mut created = DirBuilder::new().mode(0o700).create(&rt);
     if created.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists) {
         // An earlier waytty's with our pid, left behind.
-        sweep_in(&base, Some(&name), DirKind::Session, std::process::id(), read_mountinfo());
+        sweep_in(&base, Some(&name), DirKind::Session, std::process::id(), &mut read_mountinfo);
         created = DirBuilder::new().mode(0o700).create(&rt);
     }
     created.with_context(|| format!("creating {}", rt.display()))?;
@@ -462,7 +462,7 @@ pub fn child_runtime_dir() -> anyhow::Result<PathBuf> {
             // removed like any other, through file descriptors, never
             // crossing a mount, and not at all if the mount points are
             // unknown.
-            sweep_in(&base, Some(&name), DirKind::Session, std::process::id(), read_mountinfo());
+            sweep_in(&base, Some(&name), DirKind::Session, std::process::id(), &mut read_mountinfo);
             return Err(e).with_context(|| format!("locking {}", rt.display()));
         }
     }
@@ -604,11 +604,10 @@ fn check_private_runtime_dir(dir: &Path) -> Result<SessionDir, String> {
 /// (this run's own is locked, so live) and before this run makes its session
 /// dir (`child_runtime_dir`).
 pub fn sweep_stale_session_dirs() {
-    let mounts = read_mountinfo();
     if let Some(rt) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from) {
-        sweep_in(&rt, None, DirKind::Session, std::process::id(), mounts.clone());
+        sweep_in(&rt, None, DirKind::Session, std::process::id(), &mut read_mountinfo);
     }
-    sweep_in(&std::env::temp_dir(), None, DirKind::Runtime, std::process::id(), mounts);
+    sweep_in(&std::env::temp_dir(), None, DirKind::Runtime, std::process::id(), &mut read_mountinfo);
 }
 
 /// What `sweep_in` sweeps.
@@ -642,8 +641,8 @@ fn runtime_dir_name(name: &[u8]) -> bool {
 }
 
 /// Sweep the stale dirs of `kind` in `rt` (only `only`, if given). `me`: our
-/// pid (its session dir, not made yet, can only be a leftover); `mounts`:
-/// the mount points (`read_mountinfo`).
+/// pid (its session dir, not made yet, can only be a leftover); `read`:
+/// reads the mount points (`read_mountinfo`), before and after unmounting.
 ///
 /// A dir is live while its lock is held (see `SESSION_LOCK`), and stale once
 /// the lock can be taken: then, holding the lock, it is emptied and removed.
@@ -654,12 +653,19 @@ fn runtime_dir_name(name: &[u8]) -> bool {
 /// session, outliving it). Everything goes through file descriptors opened
 /// without following symlinks: the parent dir (ours alone, or, for private
 /// runtime dirs, a sticky one), the dir (owned by us, 0700, on the parent's
-/// mount), the lock file. Nothing is ever unmounted, and nothing on another
-/// mount is deleted: such a subtree stays (and so does its dir), logged. If
-/// the mount points are unknown, nothing is swept at all.
-fn sweep_in(rt: &Path, only: Option<&str>, kind: DirKind, me: u32, mounts: Option<Vec<Mount>>) {
+/// mount), the lock file.
+///
+/// FUSE filesystems (ours, if mountinfo says) still mounted in a stale dir
+/// (its teardown, the watchdog's and waytty's, both failed) are unmounted
+/// first, bounded as in teardown (see `unmount_stale`): found by the path
+/// the dir's file descriptor resolves to, and unmounted through it, so a
+/// symlink in the dir can't send the helper elsewhere. Then the mount points
+/// are read again; if anything at all is still mounted in it, the dir stays
+/// whole, logged (the next start tries again). If the mount points are
+/// unknown, nothing is swept at all.
+fn sweep_in(rt: &Path, only: Option<&str>, kind: DirKind, me: u32, read: &mut dyn FnMut() -> Option<Vec<Mount>>) {
     use std::os::unix::ffi::OsStrExt;
-    let Some(mounts) = mounts else {
+    let Some(mut mounts) = read() else {
         tracing::warn!("not sweeping {}: mount points unknown (/proc/self/mountinfo unreadable)", rt.display());
         return;
     };
@@ -752,9 +758,41 @@ fn sweep_in(rt: &Path, only: Option<&str>, kind: DirKind, me: u32, mounts: Optio
             tracing::warn!("leaving {} alone: {} in it is live", path.display(), live.to_string_lossy());
             continue;
         }
-        let inner: Vec<PathBuf> = mounts.iter().filter(|m| m.point.starts_with(&path)).map(|m| m.point.clone()).collect();
+        // Where the dir open now is: mount points are canonical paths.
+        let canon = match std::fs::read_link(format!("/proc/self/fd/{}", dir.as_raw_fd())) {
+            Ok(c) if c == path => c,
+            Ok(c) => {
+                tracing::warn!("leaving {} alone: it is at {} now", path.display(), c.display());
+                continue;
+            }
+            Err(e) => {
+                tracing::warn!("leaving {} alone: {e}", path.display());
+                continue;
+            }
+        };
+        let uid_ok = |m: &Mount| m.owner.is_none_or(|o| o == uid);
+        let fuse: Vec<PathBuf> =
+            mounts.iter().filter(|m| m.point.starts_with(&canon) && is_fuse(&m.fstype) && uid_ok(m)).map(|m| m.point.clone()).collect();
+        if !fuse.is_empty() {
+            let all: Vec<PathBuf> = mounts.iter().filter(|m| m.point.starts_with(&canon)).map(|m| m.point.clone()).collect();
+            tracing::warn!("{} FUSE filesystem(s) still mounted in {}, left behind by {by}; unmounting them", fuse.len(), path.display());
+            unmount_stale(dir.as_raw_fd(), &canon, &fuse, &all);
+            match read() {
+                Some(m) => mounts = m,
+                None => {
+                    tracing::warn!("leaving {} alone: mount points unknown (/proc/self/mountinfo unreadable)", path.display());
+                    continue;
+                }
+            }
+        }
+        let inner: Vec<PathBuf> = mounts.iter().filter(|m| m.point.starts_with(&canon)).map(|m| m.point.clone()).collect();
+        if let Some(m) = inner.first() {
+            tracing::warn!("not removing {}, left behind by {by}: {} is still mounted ({} in all)", path.display(), m.display(), inner.len());
+            continue;
+        }
         // The lock file goes last, so a dir left (half) full stays stale.
-        if let Err(e) = clear_dir(dir.as_raw_fd(), &path, &inner, Some(SESSION_LOCK)) {
+        // Never crosses a mount (one mounted since, say).
+        if let Err(e) = clear_dir(dir.as_raw_fd(), &canon, &inner, Some(SESSION_LOCK)) {
             tracing::warn!("not removing {}, left behind by {by}: {e} (anything mounted in it stays)", path.display());
             continue;
         }
@@ -888,8 +926,9 @@ fn remove_dirs(dirs: &[RuntimeDir], files: &[PathBuf]) {
             }
         };
         let ok = if inner.is_empty() {
-            // Never unmounts: the watchdog did (see `watchdog`); a FUSE
-            // filesystem still mounted stays, and so does the dir.
+            // Never unmounts: the watchdog and `unmount_unless_confirmed`
+            // did; a FUSE filesystem still mounted stays, and so does the
+            // dir (the next start unmounts it: see `sweep_in`).
             empty_session_dir(&fd, &d.path)
         } else {
             // Only what waytty put there.
@@ -1098,6 +1137,8 @@ struct Mount {
     fstype: String,
     /// Canonical.
     point: PathBuf,
+    /// The uid it belongs to, if its options say (FUSE's `user_id=`).
+    owner: Option<u32>,
 }
 
 /// The mount points in `mountinfo` (/proc/self/mountinfo's contents);
@@ -1109,8 +1150,11 @@ fn parse_mountinfo(mountinfo: &str) -> Option<Vec<Mount>> {
         .map(|line| {
             let (pre, post) = line.split_once(" - ")?;
             let mp = pre.split(' ').nth(4).filter(|mp| mp.starts_with('/'))?;
-            let fstype = post.split(' ').next().filter(|t| !t.is_empty())?;
-            Some(Mount { fstype: fstype.to_string(), point: PathBuf::from(OsString::from_vec(unescape_mountinfo(mp))) })
+            let mut post = post.split(' ');
+            let fstype = post.next().filter(|t| !t.is_empty())?;
+            // Then the source, then the superblock options.
+            let owner = post.nth(1).and_then(|opts| opts.split(',').find_map(|o| o.strip_prefix("user_id=")?.parse().ok()));
+            Some(Mount { fstype: fstype.to_string(), point: PathBuf::from(OsString::from_vec(unescape_mountinfo(mp))), owner })
         })
         .collect::<Option<Vec<_>>>()?;
     // There is always one: the root.
@@ -1152,12 +1196,17 @@ fn read_mountinfo() -> Option<Vec<Mount>> {
     }
 }
 
+/// Whether `fstype` (as in mountinfo) is FUSE's.
+fn is_fuse(fstype: &str) -> bool {
+    fstype == "fuse" || fstype.starts_with("fuse.")
+}
+
 /// The FUSE mount points under `dir` (canonical), outermost first; `None`
 /// if unknown.
 fn fuse_mounts_under(dir: &Path) -> Option<Vec<PathBuf>> {
     let mut mps: Vec<PathBuf> = read_mountinfo()?
         .into_iter()
-        .filter(|m| (m.fstype == "fuse" || m.fstype.starts_with("fuse.")) && m.point.starts_with(dir))
+        .filter(|m| is_fuse(&m.fstype) && m.point.starts_with(dir))
         .map(|m| m.point)
         .collect();
     mps.sort_by_key(|p| p.components().count());
@@ -1169,11 +1218,26 @@ const UNMOUNT_HELPER_LIMIT: Duration = Duration::from_secs(2);
 const UNMOUNT_LIMIT: Duration = Duration::from_secs(5);
 
 /// Run `prog` with `args` for at most `limit`; past it, SIGKILL it and
-/// move on (one stuck in the kernel is left behind unreaped). Returns
-/// whether it succeeded, `None` if it ran out of time.
-fn run_bounded(prog: &OsStr, args: &[&OsStr], limit: Duration) -> Option<bool> {
+/// move on (one stuck in the kernel is left behind unreaped). `keep`: a
+/// file descriptor it inherits, at the same number. Returns whether it
+/// succeeded, `None` if it ran out of time.
+fn run_bounded(prog: &OsStr, args: &[&OsStr], keep: Option<libc::c_int>, limit: Duration) -> Option<bool> {
+    use std::os::unix::process::CommandExt;
     use std::process::Stdio;
-    let mut child = match std::process::Command::new(prog).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
+    let mut cmd = std::process::Command::new(prog);
+    cmd.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    if let Some(fd) = keep {
+        // In the child, before exec: async-signal-safe.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::fcntl(fd, libc::F_SETFD, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(_) => return Some(false),
     };
@@ -1246,7 +1310,8 @@ fn unmount_fuse_under(dir: &Path) -> Unmounted {
     if mounts.is_empty() {
         return Unmounted::All;
     }
-    unmount_fuse(&mounts);
+    let targets: Vec<Target> = mounts.iter().map(|mp| Target { arg: mp.clone(), fd: None, shown: mp }).collect();
+    unmount_fuse(&targets);
     match fuse_mounts_under(dir) {
         Some(left) if left.is_empty() => Unmounted::All,
         Some(left) => {
@@ -1257,8 +1322,17 @@ fn unmount_fuse_under(dir: &Path) -> Unmounted {
     }
 }
 
+/// A FUSE mount point to unmount: the path handed to the helpers, the file
+/// descriptor that path goes through (`/proc/self/fd/N/...`, inherited by
+/// them; see `pin_mount`), and the mount point, for messages.
+struct Target<'a> {
+    arg: PathBuf,
+    fd: Option<libc::c_int>,
+    shown: &'a Path,
+}
+
 /// Unmount `mounts` (FUSE mount points), bounded (see `unmount_fuse_under`).
-fn unmount_fuse(mounts: &[PathBuf]) {
+fn unmount_fuse(mounts: &[Target]) {
     #[allow(unused_mut)]
     let mut tries: Vec<(&OsStr, &[&str])> =
         vec![("fusermount3".as_ref(), &["-u", "-z"]), ("fusermount".as_ref(), &["-u", "-z"]), ("umount".as_ref(), &["-l"])];
@@ -1277,20 +1351,82 @@ fn unmount_fuse(mounts: &[PathBuf]) {
         for (prog, args) in tries.iter() {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                eprintln!("{me}: out of time unmounting; leaving {} and the rest mounted", mp.display());
+                eprintln!("{me}: out of time unmounting; leaving {} and the rest mounted", mp.shown.display());
                 return;
             }
             let mut argv: Vec<&OsStr> = args.iter().map(|a| a.as_ref()).collect();
-            argv.push(mp.as_os_str());
-            match run_bounded(prog, &argv, left.min(UNMOUNT_HELPER_LIMIT)) {
+            argv.push(mp.arg.as_os_str());
+            match run_bounded(prog, &argv, mp.fd, left.min(UNMOUNT_HELPER_LIMIT)) {
                 Some(true) => continue 'mounts,
                 Some(false) => {}
                 // The next one may still manage, time permitting.
-                None => eprintln!("{me}: {} {} timed out; killed it", prog.to_string_lossy(), mp.display()),
+                None => eprintln!("{me}: {} {} timed out; killed it", prog.to_string_lossy(), mp.shown.display()),
             }
         }
-        eprintln!("{me}: couldn't unmount {}", mp.display());
+        eprintln!("{me}: couldn't unmount {}", mp.shown.display());
     }
+}
+
+/// The FUSE mount point `point` in the dir open as `dir` (at `canon`, where
+/// that file descriptor resolves to), pinned: the dir holding it, opened
+/// from `dir` one name at a time without following a symlink, never
+/// leaving `dir`'s mount nor opening a mount point (`mounts`: those in
+/// `dir`), and its last name. `None` if it isn't there that way.
+fn pin_mount(dir: libc::c_int, canon: &Path, point: &Path, mounts: &[PathBuf]) -> Option<(OwnedFd, std::ffi::CString)> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut names = Vec::new();
+    for c in point.strip_prefix(canon).ok()?.components() {
+        match c {
+            std::path::Component::Normal(n) => names.push(std::ffi::CString::new(n.as_bytes()).ok()?),
+            _ => return None,
+        }
+    }
+    let last = names.pop()?;
+    let here = mount_of(dir)?;
+    let mut at = unsafe { std::os::fd::BorrowedFd::borrow_raw(dir) }.try_clone_to_owned().ok()?;
+    let mut path = canon.to_path_buf();
+    for n in names {
+        path.push(OsStr::from_bytes(n.to_bytes()));
+        // A mount inside another one goes with it (lazily unmounted).
+        if mounts.contains(&path) {
+            return None;
+        }
+        let next = open_dir_at(at.as_raw_fd(), &n).ok()?;
+        if mount_of(next.as_raw_fd()) != Some(here) {
+            return None;
+        }
+        at = next;
+    }
+    Some((at, last))
+}
+
+/// Unmount the FUSE filesystems `fuse` (outermost first) in the stale dir
+/// open as `dir` (at `canon`; `mounts`: every mount point in it), bounded as
+/// in teardown (see `unmount_fuse_under`). Each goes to the helpers as
+/// `/proc/self/fd/N/NAME`, N the dir holding it (see `pin_mount`), which
+/// they inherit: they resolve it to that very dir, not to whatever a path
+/// leads to by then.
+fn unmount_stale(dir: libc::c_int, canon: &Path, fuse: &[PathBuf], mounts: &[PathBuf]) {
+    use std::os::unix::ffi::OsStrExt;
+    let mut pinned = Vec::new();
+    for mp in fuse {
+        if fuse.iter().any(|o| o != mp && mp.starts_with(o)) {
+            continue;
+        }
+        match pin_mount(dir, canon, mp, mounts) {
+            Some((fd, name)) => pinned.push((fd, name, mp)),
+            None => tracing::warn!("not unmounting {}: not reachable from its runtime dir without leaving it", mp.display()),
+        }
+    }
+    let targets: Vec<Target> = pinned
+        .iter()
+        .map(|(fd, name, mp)| Target {
+            arg: Path::new(&format!("/proc/self/fd/{}", fd.as_raw_fd())).join(OsStr::from_bytes(name.to_bytes())),
+            fd: Some(fd.as_raw_fd()),
+            shown: mp,
+        })
+        .collect();
+    unmount_fuse(&targets);
 }
 
 /// Set in the watchdog (see `watchdog`), for messages.
@@ -3137,7 +3273,12 @@ mod sweep_tests {
     }
 
     fn mounts() -> Option<Vec<Mount>> {
-        Some(vec![Mount { fstype: "ext4".into(), point: "/".into() }])
+        Some(vec![Mount { fstype: "ext4".into(), point: "/".into(), owner: None }])
+    }
+
+    /// Reads `m` as the mount points, every time.
+    fn fixed(m: Option<Vec<Mount>>) -> impl FnMut() -> Option<Vec<Mount>> {
+        move || m.clone()
     }
 
     #[test]
@@ -3171,7 +3312,7 @@ mod sweep_tests {
         let open = session_dir(&rt, me + 3, true);
         std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        sweep_in(&rt, None, DirKind::Session, me, mounts());
+        sweep_in(&rt, None, DirKind::Session, me, &mut fixed(mounts()));
         assert!(live.join("pipewire/deep/file").exists() && live.join("bus").exists(), "live one intact");
         assert!(other.join("pipewire/deep/file").exists(), "other live one intact");
         assert!(!stale.exists(), "stale one gone");
@@ -3181,7 +3322,7 @@ mod sweep_tests {
 
         // Its waytty killed: its lock is free now; the next sweep takes it.
         drop(_held);
-        sweep_in(&rt, None, DirKind::Session, me, mounts());
+        sweep_in(&rt, None, DirKind::Session, me, &mut fixed(mounts()));
         assert!(!live.exists(), "swept once its lock was free");
         assert!(other.exists());
         std::fs::remove_dir_all(rt).unwrap();
@@ -3194,7 +3335,7 @@ mod sweep_tests {
         // No lock file (an older waytty): pid 1 is alive, the other is not.
         let alive = session_dir(&rt, 1, false);
         let dead = session_dir(&rt, dead_pid(), false);
-        sweep_in(&rt, None, DirKind::Session, me, mounts());
+        sweep_in(&rt, None, DirKind::Session, me, &mut fixed(mounts()));
         assert!(alive.join("bus").exists());
         assert!(!dead.exists());
         std::fs::remove_dir_all(rt).unwrap();
@@ -3206,17 +3347,17 @@ mod sweep_tests {
         // Our (injected) pid: alive, but its dir can only be a leftover.
         let me = std::process::id();
         let old = session_dir(&rt, me, false);
-        sweep_in(&rt, Some(&format!("waytty-session-{me}")), DirKind::Session, me, mounts());
+        sweep_in(&rt, Some(&format!("waytty-session-{me}")), DirKind::Session, me, &mut fixed(mounts()));
         assert!(!old.exists());
         let locked = session_dir(&rt, me, true);
-        sweep_in(&rt, None, DirKind::Session, me, mounts());
+        sweep_in(&rt, None, DirKind::Session, me, &mut fixed(mounts()));
         assert!(!locked.exists());
         // Our own live one, locked as `child_runtime_dir` does: stays.
         let d = rt.join(format!("waytty-session-{me}"));
         DirBuilder::new().mode(0o700).create(&d).unwrap();
         let lock = lock_dir(&d).unwrap();
         assert!(d.join(".waytty.lock").exists() && !d.join(".waytty.lock.new").exists());
-        sweep_in(&rt, None, DirKind::Session, me + 1, mounts());
+        sweep_in(&rt, None, DirKind::Session, me + 1, &mut fixed(mounts()));
         assert!(d.join(".waytty.lock").exists(), "held by us");
         drop(lock);
         std::fs::remove_dir_all(rt).unwrap();
@@ -3265,17 +3406,20 @@ mod sweep_tests {
         std::os::unix::fs::symlink(&target, root.join(format!("waytty-runtime-{}-hhhhhh", unsafe { libc::getuid() }))).unwrap();
 
         // Session dirs are not what this kind sweeps, and the reverse.
-        sweep_in(&root, None, DirKind::Session, me, mounts());
+        sweep_in(&root, None, DirKind::Session, me, &mut fixed(mounts()));
         assert!(stale.exists(), "not a session dir");
-        sweep_in(&root, None, DirKind::Runtime, me, None);
+        sweep_in(&root, None, DirKind::Runtime, me, &mut fixed(None));
         assert!(stale.join("dbus-1/deep/file").exists(), "mount points unknown: nothing deleted");
         std::fs::create_dir(stale.join("doc")).unwrap();
         let canon = std::fs::canonicalize(&stale).unwrap();
-        sweep_in(&root, None, DirKind::Runtime, me, Some(vec![Mount { fstype: "fuse.portal".into(), point: canon.join("doc") }]));
-        assert!(stale.join("doc").exists() && stale.join(".waytty.lock").exists(), "a mount in it: never crossed, the dir stays");
+        sweep_in(&root, None, DirKind::Runtime, me, &mut fixed(Some(vec![Mount { fstype: "tmpfs".into(), point: canon.join("doc"), owner: None }])));
+        assert!(
+            stale.join("doc").exists() && stale.join("dbus-1/deep/file").exists() && stale.join(".waytty.lock").exists(),
+            "a mount in it (not FUSE: not unmounted): the dir stays whole"
+        );
         std::fs::remove_dir(stale.join("doc")).unwrap();
 
-        sweep_in(&root, None, DirKind::Runtime, me, mounts());
+        sweep_in(&root, None, DirKind::Runtime, me, &mut fixed(mounts()));
         assert!(!stale.exists() && !inner.exists(), "stale one gone, with its session dir");
         assert!(live.join("dbus-1/deep/file").exists(), "live one intact");
         assert!(unlocked.join("dbus-1/deep/file").exists(), "no lock file: left alone");
@@ -3285,7 +3429,7 @@ mod sweep_tests {
 
         // Its waytty killed: the next sweep takes it.
         drop(held);
-        sweep_in(&root, None, DirKind::Runtime, me, mounts());
+        sweep_in(&root, None, DirKind::Runtime, me, &mut fixed(mounts()));
         assert!(!live.exists(), "swept once its lock was free");
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -3294,14 +3438,69 @@ mod sweep_tests {
     fn unknown_mounts_delete_nothing() {
         let rt = runtime("nomounts");
         let stale = session_dir(&rt, dead_pid(), true);
-        sweep_in(&rt, None, DirKind::Session, std::process::id(), None);
+        sweep_in(&rt, None, DirKind::Session, std::process::id(), &mut fixed(None));
         assert!(stale.join("pipewire/deep/file").exists());
-        // Mounted on (by mountinfo): not even opened.
+        // Something still mounted in it (another uid's FUSE filesystem: not
+        // ours to unmount): the dir stays whole.
         let canon = std::fs::canonicalize(&stale).unwrap();
-        sweep_in(&rt, None, DirKind::Session, std::process::id(), Some(vec![Mount { fstype: "fuse.x".into(), point: canon.join("pipewire") }]));
-        assert!(stale.join("pipewire/deep/file").exists(), "the mounted subtree stays");
-        assert!(!stale.join("bus").exists(), "the rest goes");
+        let other = Some(vec![Mount { fstype: "fuse.x".into(), point: canon.join("pipewire"), owner: Some(unsafe { libc::getuid() } + 1) }]);
+        sweep_in(&rt, None, DirKind::Session, std::process::id(), &mut fixed(other));
+        assert!(stale.join("pipewire/deep/file").exists() && stale.join("bus").exists(), "nothing deleted");
         assert!(stale.join(".waytty.lock").exists(), "still recognisable as stale");
+        // Unknown after unmounting: nothing deleted either.
+        let fuse = vec![Mount { fstype: "fuse.portal".into(), point: canon.join("pipewire"), owner: None }];
+        let mut reads = 0;
+        sweep_in(&rt, None, DirKind::Session, std::process::id(), &mut || {
+            reads += 1;
+            (reads == 1).then(|| fuse.clone())
+        });
+        assert_eq!(reads, 2, "read again after unmounting");
+        assert!(stale.join("bus").exists(), "nothing deleted");
+        std::fs::remove_dir_all(rt).unwrap();
+    }
+
+    #[test]
+    fn stale_fuse_mounts_are_unmounted_then_the_dir_goes() {
+        let rt = runtime("unmount");
+        let me = std::process::id();
+        let uid = unsafe { libc::getuid() };
+        let live = session_dir(&rt, me + 1, true);
+        let _held = hold(&live);
+        let stale = session_dir(&rt, dead_pid(), true);
+        std::fs::create_dir(stale.join("doc")).unwrap();
+        let (live_c, stale_c) = (std::fs::canonicalize(&live).unwrap(), std::fs::canonicalize(&stale).unwrap());
+        let portal = |at: &Path| Mount { fstype: "fuse.portal".into(), point: at.join("doc"), owner: Some(uid) };
+        // Mounted in both: the live one's is never considered; the stale
+        // one's (no real mount here: the helpers fail) is gone when looked
+        // at again, so the dir goes.
+        let first = vec![portal(&live_c), portal(&stale_c)];
+        let mut reads = 0;
+        sweep_in(&rt, None, DirKind::Session, me, &mut || {
+            reads += 1;
+            Some(if reads == 1 { first.clone() } else { vec![portal(&live_c)] })
+        });
+        assert_eq!(reads, 2, "read again after unmounting, once");
+        assert!(!stale.exists(), "unmounted, then removed");
+        assert!(live.join("bus").exists(), "live one intact");
+        std::fs::remove_dir_all(rt).unwrap();
+    }
+
+    #[test]
+    fn pinned_mounts_never_follow_symlinks() {
+        let rt = runtime("pin");
+        std::fs::create_dir_all(rt.join("d/a/b/doc")).unwrap();
+        let outside = rt.join("outside");
+        std::fs::create_dir_all(outside.join("doc")).unwrap();
+        std::os::unix::fs::symlink(&outside, rt.join("d/link")).unwrap();
+        let dir = File::open(rt.join("d")).unwrap();
+        let canon = std::fs::read_link(format!("/proc/self/fd/{}", dir.as_raw_fd())).unwrap();
+        let (fd, name) = pin_mount(dir.as_raw_fd(), &canon, &canon.join("a/b/doc"), &[]).unwrap();
+        assert_eq!(name.as_c_str(), c"doc");
+        assert_eq!(std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd())).unwrap(), canon.join("a/b"));
+        assert!(pin_mount(dir.as_raw_fd(), &canon, &canon.join("link/doc"), &[]).is_none(), "symlink not followed");
+        assert!(pin_mount(dir.as_raw_fd(), &canon, &canon.join("a/../link/doc"), &[]).is_none(), "no ..");
+        assert!(pin_mount(dir.as_raw_fd(), &canon, &outside.join("doc"), &[]).is_none(), "not in the dir");
+        assert!(pin_mount(dir.as_raw_fd(), &canon, &canon.join("a/b/doc"), &[canon.join("a")]).is_none(), "no mount point opened");
         std::fs::remove_dir_all(rt).unwrap();
     }
 }
@@ -3313,10 +3512,11 @@ mod mountinfo_tests {
     #[test]
     fn parses_mountinfo() {
         let info = "22 1 0:21 / /run/user/1000 rw - tmpfs tmpfs rw\n\
-                    90 22 0:60 / /run/user/1000/waytty-session-7/doc rw - fuse.portal portal rw\n\
+                    90 22 0:60 / /run/user/1000/waytty-session-7/doc rw - fuse.portal portal rw,user_id=1000,group_id=1000\n\
                     92 22 0:62 / /run/user/1000/waytty-session-7/a\\040b rw - tmpfs none rw\n";
         let m = parse_mountinfo(info).unwrap();
-        assert_eq!(m[1], Mount { fstype: "fuse.portal".into(), point: "/run/user/1000/waytty-session-7/doc".into() });
+        assert_eq!(m[1], Mount { fstype: "fuse.portal".into(), point: "/run/user/1000/waytty-session-7/doc".into(), owner: Some(1000) });
+        assert_eq!(m[0].owner, None);
         assert_eq!(m[2].point, PathBuf::from("/run/user/1000/waytty-session-7/a b"));
         // Anything off: unknown, not "no mounts".
         assert_eq!(parse_mountinfo(""), None);

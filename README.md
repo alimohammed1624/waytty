@@ -512,8 +512,16 @@ in them is deleted.
 The session's runtime dir holds a lock file, `.waytty.lock`, locked
 (`flock`) by waytty and its watchdog for as long as either lives. The next
 waytty to start removes dirs whose lock is free (left by a SIGKILL), through
-file descriptors, without following symlinks or crossing mounts, and
-unmounts nothing: a mounted subtree stays, logged. A dir without a lock file
+file descriptors, without following symlinks or crossing mounts. If both
+the watchdog and waytty failed to unmount, FUSE filesystems may still be
+mounted in such a dir: the next waytty finds them in
+`/proc/self/mountinfo` by the path the dir's verified file descriptor
+resolves to (only FUSE ones, and only ours), unmounts them with the same
+bounded helpers, through that file descriptor (`/proc/self/fd/N/NAME`, the
+dir holding the mount point opened one name at a time without following
+symlinks), and looks again. Only if nothing at all is mounted there any
+more is the dir removed; otherwise it stays whole, logged, for the next
+start. A live session's dir (its lock held) is never touched. A dir without a lock file
 (from an older waytty) goes once the waytty its name names is gone. Isolated sessions run
 with `GVFS_DISABLE_FUSE=1`, so gvfs mounts nothing there. A runtime dir is only removed while it is still
 the one waytty created. The private `XDG_RUNTIME_DIR` waytty makes when none
@@ -565,8 +573,9 @@ private 0700 directory in `/tmp` for its socket, removes it on exit, and puts
 the default log in `~/.local/state/waytty/` instead. That directory is
 locked while the session runs, like a session's private runtime dir: after
 a SIGKILL, the next waytty removes it once its lock is free, with the same
-care (ours, 0700, not a symlink, never crossing or unmounting a mount,
-nothing at all if the mount points are unknown).
+care (ours, 0700, not a symlink, never crossing a mount, unmounting stale
+FUSE filesystems in it first as above, nothing at all if the mount points
+are unknown).
 
 ## How it works
 
@@ -768,6 +777,12 @@ dmabufs), 0.1.3 took 670 ms per typed character: every frame was a full
   would open the overview, so waytty moves it to the middle of the screen
   (along the top edge, which doesn't trigger the corner) once the virtual
   monitor exists.
+* **A stalled unmount helper can outlive waytty.** If the watchdog dies, and
+  then waytty is SIGKILLed during its own fallback unmount while a
+  `fusermount3` or `umount` it started hangs, that helper is left running
+  (it is outside the session). The mount it was after is unmounted by the
+  next waytty to start; the helper itself is left alone and exits when its
+  unmount does.
 * **Fonts look large in nested labwc.** wlroots reports a physical size of 0
   mm for nested outputs, and some apps pick a larger default font then.
 
