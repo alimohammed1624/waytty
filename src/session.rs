@@ -3288,12 +3288,11 @@ mod sweep_tests {
         rt
     }
 
-    /// A pid that is free (a child that exited).
-    fn dead_pid() -> u32 {
-        let mut c = std::process::Command::new("true").spawn().unwrap();
-        let pid = c.id();
-        c.wait().unwrap();
-        pid
+    /// Fake waytty pid `n` for a dir's name: above any `pid_max` (at most
+    /// 2^22), so no process has it (`pid_gone`), and distinct for each `n`,
+    /// so no two dirs collide, whatever pids the test's neighbours get.
+    fn fake_pid(n: u32) -> u32 {
+        1_000_000_000 + n
     }
 
     /// A session dir with some content, a lock file if `lock`.
@@ -3316,6 +3315,25 @@ mod sweep_tests {
         f
     }
 
+    /// Sweep until all of `dirs` are gone (true), for at most 5 s. Once a
+    /// lock is dropped (by the test, or by an earlier sweep that took it and
+    /// left the dir), a process another test forks just then still shares
+    /// that open file, and with it the lock, until its exec closes it: for
+    /// a moment the lock stays held.
+    fn swept_once_free(dirs: &[&Path], mut sweep: impl FnMut()) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            sweep();
+            if dirs.iter().all(|d| !d.exists()) {
+                return true;
+            }
+            if Instant::now() > deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     fn mounts() -> Option<Vec<Mount>> {
         Some(vec![Mount { id: 0, fstype: "ext4".into(), point: "/".into(), owner: None }])
     }
@@ -3329,11 +3347,12 @@ mod sweep_tests {
     fn live_dirs_stay_stale_ones_go() {
         let rt = runtime("live");
         let me = std::process::id();
-        // Two live sessions: one with a dead pid in its name, timestamps
-        // far in the future and the past (no clock is consulted).
-        let live = session_dir(&rt, dead_pid(), true);
+        // Two live sessions (no process has the pids in their names: only
+        // the lock counts), timestamps far in the future and the past (no
+        // clock is consulted).
+        let live = session_dir(&rt, fake_pid(1), true);
         let _held = hold(&live);
-        let other = session_dir(&rt, me + 1, true);
+        let other = session_dir(&rt, fake_pid(9), true);
         let _held2 = hold(&other);
         for (d, t) in [(&live, 4_102_444_800i64), (&other, 1)] {
             let c = std::ffi::CString::new(d.as_os_str().as_encoded_bytes()).unwrap();
@@ -3341,7 +3360,7 @@ mod sweep_tests {
             assert_eq!(unsafe { libc::utimensat(libc::AT_FDCWD, c.as_ptr(), ts.as_ptr(), 0) }, 0);
         }
         // Stale: its lock is free (its waytty and watchdog are gone).
-        let stale = session_dir(&rt, me + 2, true);
+        let stale = session_dir(&rt, fake_pid(10), true);
         // Outside, behind a symlink in a stale dir.
         let outside = rt.join("outside");
         std::fs::create_dir(&outside).unwrap();
@@ -3351,9 +3370,9 @@ mod sweep_tests {
         let target = rt.join("target");
         DirBuilder::new().mode(0o700).create(&target).unwrap();
         std::fs::write(target.join("keep"), "x").unwrap();
-        std::os::unix::fs::symlink(&target, rt.join(format!("waytty-session-{}", dead_pid()))).unwrap();
+        std::os::unix::fs::symlink(&target, rt.join(format!("waytty-session-{}", fake_pid(2)))).unwrap();
         // Not ours to sweep: mode 0755.
-        let open = session_dir(&rt, me + 3, true);
+        let open = session_dir(&rt, fake_pid(11), true);
         std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         sweep_in(&rt, None, DirKind::Session, me, &mut fixed(mounts()));
@@ -3366,8 +3385,10 @@ mod sweep_tests {
 
         // Its waytty killed: its lock is free now; the next sweep takes it.
         drop(_held);
-        sweep_in(&rt, None, DirKind::Session, me, &mut fixed(mounts()));
-        assert!(!live.exists(), "swept once its lock was free");
+        let swept = swept_once_free(&[&live], || {
+            sweep_in(&rt, None, DirKind::Session, me, &mut fixed(mounts()));
+        });
+        assert!(swept, "swept once its lock was free");
         assert!(other.exists());
         std::fs::remove_dir_all(rt).unwrap();
     }
@@ -3378,7 +3399,7 @@ mod sweep_tests {
         let me = std::process::id();
         // No lock file (an older waytty): pid 1 is alive, the other is not.
         let alive = session_dir(&rt, 1, false);
-        let dead = session_dir(&rt, dead_pid(), false);
+        let dead = session_dir(&rt, fake_pid(3), false);
         sweep_in(&rt, None, DirKind::Session, me, &mut fixed(mounts()));
         assert!(alive.join("bus").exists());
         assert!(!dead.exists());
@@ -3401,7 +3422,7 @@ mod sweep_tests {
         DirBuilder::new().mode(0o700).create(&d).unwrap();
         let lock = lock_dir(&d).unwrap();
         assert!(d.join(".waytty.lock").exists() && !d.join(".waytty.lock.new").exists());
-        sweep_in(&rt, None, DirKind::Session, me + 1, &mut fixed(mounts()));
+        sweep_in(&rt, None, DirKind::Session, fake_pid(0), &mut fixed(mounts()));
         assert!(d.join(".waytty.lock").exists(), "held by us");
         drop(lock);
         std::fs::remove_dir_all(rt).unwrap();
@@ -3427,14 +3448,14 @@ mod sweep_tests {
         let me = std::process::id();
         let stale = private_runtime(&root, "aaaaaa", true);
         // With a stale session dir in it, its lock free too.
-        let inner = session_dir(&stale, dead_pid(), true);
+        let inner = session_dir(&stale, fake_pid(4), true);
         let live = private_runtime(&root, "bbbbbb", false);
         let held = lock_dir(&live).unwrap();
         // No lock file (an older waytty's, or one still being made).
         let unlocked = private_runtime(&root, "cccccc", false);
         // Stale itself, but a live session in it (a waytty run inside).
         let nested = private_runtime(&root, "dddddd", true);
-        let nested_session = session_dir(&nested, me + 1, true);
+        let nested_session = session_dir(&nested, fake_pid(12), true);
         let _nested_held = hold(&nested_session);
         // Not ours to sweep: mode 0755, another uid's name, a bad name.
         let open = private_runtime(&root, "eeeeee", true);
@@ -3463,8 +3484,11 @@ mod sweep_tests {
         );
         std::fs::remove_dir(stale.join("doc")).unwrap();
 
-        sweep_in(&root, None, DirKind::Runtime, me, &mut fixed(mounts()));
-        assert!(!stale.exists() && !inner.exists(), "stale one gone, with its session dir");
+        // Its lock was taken (and dropped) by the sweep before.
+        let swept = swept_once_free(&[&stale, &inner], || {
+            sweep_in(&root, None, DirKind::Runtime, me, &mut fixed(mounts()));
+        });
+        assert!(swept, "stale one gone, with its session dir");
         assert!(live.join("dbus-1/deep/file").exists(), "live one intact");
         assert!(unlocked.join("dbus-1/deep/file").exists(), "no lock file: left alone");
         assert!(nested_session.join("bus").exists() && nested.join("wayland-1").exists(), "live session in it: left alone");
@@ -3473,15 +3497,17 @@ mod sweep_tests {
 
         // Its waytty killed: the next sweep takes it.
         drop(held);
-        sweep_in(&root, None, DirKind::Runtime, me, &mut fixed(mounts()));
-        assert!(!live.exists(), "swept once its lock was free");
+        let swept = swept_once_free(&[&live], || {
+            sweep_in(&root, None, DirKind::Runtime, me, &mut fixed(mounts()));
+        });
+        assert!(swept, "swept once its lock was free");
         std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn unknown_mounts_delete_nothing() {
         let rt = runtime("nomounts");
-        let stale = session_dir(&rt, dead_pid(), true);
+        let stale = session_dir(&rt, fake_pid(5), true);
         sweep_in(&rt, None, DirKind::Session, std::process::id(), &mut fixed(None));
         assert!(stale.join("pipewire/deep/file").exists());
         // Something still mounted in it (another uid's FUSE filesystem: not
@@ -3491,7 +3517,13 @@ mod sweep_tests {
         sweep_in(&rt, None, DirKind::Session, std::process::id(), &mut fixed(other));
         assert!(stale.join("pipewire/deep/file").exists() && stale.join("bus").exists(), "nothing deleted");
         assert!(stale.join(".waytty.lock").exists(), "still recognisable as stale");
-        // Unknown after unmounting: nothing deleted either.
+        std::fs::remove_dir_all(rt).unwrap();
+        // Unknown after unmounting: nothing deleted either. A fresh dir: the
+        // lock the sweep above took and dropped may stay held for a moment
+        // (see `swept_once_free`).
+        let rt = runtime("nomounts2");
+        let stale = session_dir(&rt, fake_pid(21), true);
+        let canon = std::fs::canonicalize(&stale).unwrap();
         let fuse = vec![Mount { id: 0, fstype: "fuse.portal".into(), point: canon.join("pipewire"), owner: None }];
         let mut reads = 0;
         sweep_in(&rt, None, DirKind::Session, std::process::id(), &mut || {
@@ -3508,9 +3540,9 @@ mod sweep_tests {
         let rt = runtime("unmount");
         let me = std::process::id();
         let uid = unsafe { libc::getuid() };
-        let live = session_dir(&rt, me + 1, true);
+        let live = session_dir(&rt, fake_pid(13), true);
         let _held = hold(&live);
-        let stale = session_dir(&rt, dead_pid(), true);
+        let stale = session_dir(&rt, fake_pid(6), true);
         std::fs::create_dir(stale.join("doc")).unwrap();
         let (live_c, stale_c) = (std::fs::canonicalize(&live).unwrap(), std::fs::canonicalize(&stale).unwrap());
         let portal = |at: &Path| Mount { id: 0, fstype: "fuse.portal".into(), point: at.join("doc"), owner: Some(uid) };
@@ -3533,7 +3565,7 @@ mod sweep_tests {
     fn unreadable_mounts_after_unmounting_stop_the_sweep() {
         let rt = runtime("stop");
         let uid = unsafe { libc::getuid() };
-        let (a, b) = (session_dir(&rt, dead_pid(), true), session_dir(&rt, dead_pid(), true));
+        let (a, b) = (session_dir(&rt, fake_pid(7), true), session_dir(&rt, fake_pid(8), true));
         let portal = |at: &Path| Mount { id: 0, fstype: "fuse.portal".into(), point: std::fs::canonicalize(at).unwrap().join("doc"), owner: Some(uid) };
         let first = vec![portal(&a), portal(&b)];
         let mut reads = 0;
