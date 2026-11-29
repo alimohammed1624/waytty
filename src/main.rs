@@ -197,6 +197,8 @@ fn main() {
             1
         }
     };
+    // Another thread's panic decides the exit (101), after its cleanup.
+    tty::yield_to_panic();
     // The panic hook does the same after its teardown.
     session::remove_runtime_dirs();
     std::process::exit(code);

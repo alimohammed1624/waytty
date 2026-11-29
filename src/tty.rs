@@ -375,6 +375,8 @@ pub fn install_panic_hook() {
         // The processes are gone (or were never started). Unmounts whatever
         // is still mounted: the watchdog's answer isn't waited for here.
         crate::session::unmount_unless_confirmed();
+        #[cfg(debug_assertions)]
+        debug_slow_cleanup();
         crate::session::remove_runtime_dirs();
         tracing::error!("panic: {info}");
         prev(info);
@@ -384,6 +386,31 @@ pub fn install_panic_hook() {
         }
         unsafe { libc::_exit(101) };
     }));
+}
+
+/// Before the process exits normally: if another thread's panic owns the
+/// cleanup (see `install_panic_hook`), wait for it to end the process (with
+/// 101) instead of exiting with another status in the middle of it. A
+/// panic on a GNOME or PipeWire thread stops the session, so the main loop
+/// ends on its own soon after; it must not decide the exit.
+pub fn yield_to_panic() {
+    let owner = PANIC_OWNER.load(Ordering::SeqCst);
+    if owner != 0 && owner != unsafe { libc::gettid() } {
+        tracing::info!("waiting for the panic on thread {owner} to end waytty");
+        loop {
+            std::thread::park();
+        }
+    }
+}
+
+/// Debug builds: with `WAYTTY_DEBUG_PANIC_THREADS=other`, the panic hook's
+/// cleanup takes 3 s longer once the session is stopped, so the main loop,
+/// which ends with it, finishes its own teardown first and must wait.
+#[cfg(debug_assertions)]
+fn debug_slow_cleanup() {
+    if std::env::var_os("WAYTTY_DEBUG_PANIC_THREADS").is_some_and(|v| v == "other") {
+        std::thread::sleep(Duration::from_secs(3));
+    }
 }
 
 /// Debug builds: with `WAYTTY_DEBUG_PANIC_THREADS=1`, the panic hook's owner
