@@ -1,10 +1,4 @@
-<p align="center">
-  <picture>
-    <source srcset="media/wordmark-dark.svg" media="(prefers-color-scheme: dark)">
-    <source srcset="media/wordmark-light.svg" media="(prefers-color-scheme: light)">
-    <img src="media/wordmark-light.svg" alt="waytty" width="380">
-  </picture>
-</p>
+<h1 align="center">waytty</h1>
 
 <p align="center">A Wayland compositor whose output is your terminal. A remote desktop over plain SSH.</p>
 
