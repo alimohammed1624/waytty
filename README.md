@@ -204,6 +204,11 @@ stdout and stderr go to the log file, never to your terminal.
 Without `--desktop` or a command, waytty runs the first of these that is
 installed (the log says which one it picked and why):
 
+<details>
+<summary><strong>A pin, then your own desktop, then full desktops before window managers</strong></summary>
+
+<br>
+
 1. **A pin:** a `desktop=NAME` line in `~/.config/waytty/desktop`
    (`$XDG_CONFIG_HOME/waytty/desktop`). The installer writes one only when it
    installed that desktop itself or you set `WAYTTY_DESKTOP`. Write one
@@ -220,6 +225,8 @@ installed (the log says which one it picked and why):
 4. **Full desktops before window managers:** kde, gnome, labwc, sway,
    weston.
 
+</details>
+
 ### Keybindings
 
 | Keys | Action |
@@ -231,6 +238,11 @@ kitty's own shortcuts, such as <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>T</kbd>,
 are handled by kitty first and never reach waytty.
 
 ### Flags
+
+<details>
+<summary><strong>All flags</strong> (<code>--scale</code>, <code>--max-fps</code>, <code>--xkb-layout</code>, <code>--no-isolate</code>, <code>--log</code> and more)</summary>
+
+<br>
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
@@ -247,6 +259,8 @@ are handled by kitty first and never reach waytty.
 | `--log FILE` | `$XDG_RUNTIME_DIR/waytty-<pid>.log` | Log for waytty, its stderr and the child's output; created with mode 0600 and never through a symlink |
 | `--probe-timeout MS` | `3000` | How long to wait for the terminal's answers at startup |
 | `--no-wlr-env` | off | Don't set the `WLR_*` defaults for the child |
+
+</details>
 
 <details>
 <summary><strong>Logging and profiling</strong></summary>
@@ -356,8 +370,7 @@ Every session is isolated by default: plain `waytty`, any `--desktop` and
 | --- | --- |
 | `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME` and `XDG_CACHE_HOME`, under `~/.local/state/waytty/isolate/<name>/` | `$HOME` and the rest of your home directory |
 | Its own D-Bus session bus | The system bus and the machine |
-| Its own runtime dir | One scope in your systemd user manager, so waytty can stop every process on exit |
-| No logind session, so it can't lock your real session | |
+| Its own runtime dir, and no logind session, so it can't lock your real session | One scope in your systemd user manager, so waytty can stop every process on exit |
 
 `--no-isolate` is the opt-out. It shares your real XDG dirs, session bus and
 runtime dir with the nested session, and waytty prints a warning before
